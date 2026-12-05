@@ -12,14 +12,48 @@ import (
 	"net/http"
 	"net/http/httputil"
 	"net/url"
+	"os"
+	"sync"
 	"time"
 )
 
 type SmartBroker struct {
-	cache    *CacheStore
-	notifier *PodNotifier
-	client   *http.Client
-	baseURL  string
+	cache     *CacheStore
+	notifier  *PodNotifier
+	client    *http.Client
+	baseURL   string
+	logWriter io.Writer
+	logCloser io.Closer
+	logMu     sync.Mutex
+}
+
+func NewSmartBroker(cache *CacheStore, notifier *PodNotifier, client *http.Client, baseURL, logPath string) (*SmartBroker, error) {
+	f, err := os.OpenFile(logPath, os.O_CREATE|os.O_WRONLY|os.O_APPEND, 0644)
+	if err != nil {
+		return nil, fmt.Errorf("open log file %q: %w", logPath, err)
+	}
+
+	return &SmartBroker{
+		cache:     cache,
+		notifier:  notifier,
+		client:    client,
+		baseURL:   baseURL,
+		logWriter: f,
+		logCloser: f,
+	}, nil
+}
+
+func (b *SmartBroker) Close() error {
+	b.logMu.Lock()
+	defer b.logMu.Unlock()
+
+	if b.logCloser != nil {
+		err := b.logCloser.Close()
+		b.logCloser = nil
+		b.logWriter = nil
+		return err
+	}
+	return nil
 }
 
 func runtimeConfig(runtime string) (image string, port int) {
@@ -30,11 +64,34 @@ func runtimeConfig(runtime string) (image string, port int) {
 }
 
 func (b *SmartBroker) ServeHTTP(w http.ResponseWriter, r *http.Request) {
+	startTime := time.Now()
+	rec := &statusRecorder{
+		ResponseWriter: w,
+		statusCode:     http.StatusOK,
+	}
+
+	startMode := "warm"
+	podName := ""
+	desiredRuntime := "spin"
+
+	defer func() {
+		elapsed := time.Since(startTime)
+		b.recordRequestLog(brokerLogEntry{
+			Timestamp:  startTime.UTC().Format(time.RFC3339Nano),
+			Method:     r.Method,
+			Path:       r.URL.RequestURI(),
+			BytesIn:    r.ContentLength,
+			Runtime:    desiredRuntime,
+			StartMode:  startMode,
+			PodName:    podName,
+			Status:     rec.statusCode,
+			DurationMs: float64(elapsed.Microseconds()) / 1000.0,
+		})
+	}()
+
 	topo := b.cache.Get()
 
 	const payloadThreshold = 500 * 1024
-	desiredRuntime := "spin"
-
 	if r.ContentLength > payloadThreshold || r.URL.Query().Get("heavy") == "true" {
 		desiredRuntime = "runc"
 		log.Printf("Payload size (%d bytes) exceeds threshold. Routing to Docker (runc)", r.ContentLength)
@@ -49,24 +106,29 @@ func (b *SmartBroker) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		targetPod = &warmPods[0]
 	}
 
+	var targetStr string
+	var transport http.RoundTripper = http.DefaultTransport
+
 	if targetPod == nil {
+		startMode = "cold"
 		log.Printf("No warm instance found for runtime: [%s]. Initiating event-driven cold start...", desiredRuntime)
 
 		eligibleNodes := topo.CompatibleNodes[desiredRuntime]
 		if len(eligibleNodes) == 0 {
-			http.Error(w, fmt.Sprintf("503 - No cluster nodes support runtime: %s", desiredRuntime), http.StatusServiceUnavailable)
+			http.Error(rec, fmt.Sprintf("503 - No cluster nodes support runtime: %s", desiredRuntime), http.StatusServiceUnavailable)
 			return
 		}
 
 		targetNodeName := eligibleNodes[0]
 		log.Printf("Selected compatible node [%s] for cold-starting [%s]", targetNodeName, desiredRuntime)
 
-		podName, err := triggerColdStart(b.client, b.baseURL, "default", targetNodeName, desiredRuntime)
+		createdPodName, err := triggerColdStart(b.client, b.baseURL, "default", targetNodeName, desiredRuntime)
 		if err != nil {
 			log.Printf("Failed to trigger cold start pod: %v", err)
-			http.Error(w, "503 - Failed to trigger cold start", http.StatusServiceUnavailable)
+			http.Error(rec, "503 - Failed to trigger cold start", http.StatusServiceUnavailable)
 			return
 		}
+		podName = createdPodName
 
 		podReadyChan := b.notifier.Subscribe(podName)
 		defer b.notifier.Unsubscribe(podName, podReadyChan)
@@ -79,52 +141,39 @@ func (b *SmartBroker) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		var podIP string
 		select {
 		case <-waitCtx.Done():
-			http.Error(w, "504 - Gateway Timeout: Cold start took too long", http.StatusGatewayTimeout)
+			http.Error(rec, "504 - Gateway Timeout: Cold start took too long", http.StatusGatewayTimeout)
 			return
 		case podIP = <-podReadyChan:
 			log.Printf("Received instant pod IP via Watch stream: [%s]", podIP)
 		}
 
-		targetStr := fmt.Sprintf("http://%s:%d", podIP, targetPort)
-		targetURL, err := url.Parse(targetStr)
-		if err != nil {
-			http.Error(w, "Internal proxy error parsing target IP", http.StatusInternalServerError)
-			return
+		targetStr = fmt.Sprintf("http://%s:%d", podIP, targetPort)
+		transport = &coldStartTransport{
+			transport: http.DefaultTransport,
 		}
-
 		log.Printf("Routing queued request for [%s] to freshly warmed Pod at: [%s]", desiredRuntime, targetStr)
-
-		proxy := &httputil.ReverseProxy{
-			Rewrite: func(preq *httputil.ProxyRequest) {
-				preq.SetURL(targetURL)
-				preq.SetXForwarded()
-			},
-			Transport: &coldStartTransport{
-				transport: http.DefaultTransport,
-			},
-		}
-
-		proxy.ServeHTTP(w, r)
-		return
+	} else {
+		startMode = "warm"
+		podName = targetPod.Name
+		targetStr = fmt.Sprintf("http://%s:%d", targetPod.IP, targetPort)
+		log.Printf("Routing warm request for [%s] to Pod: %s (%s)", desiredRuntime, targetPod.Name, targetStr)
 	}
 
-	targetStr := fmt.Sprintf("http://%s:%d", targetPod.IP, targetPort)
 	targetURL, err := url.Parse(targetStr)
 	if err != nil {
-		http.Error(w, "Internal proxy error parsing target IP", http.StatusInternalServerError)
+		http.Error(rec, "Internal proxy error parsing target IP", http.StatusInternalServerError)
 		return
 	}
-
-	log.Printf("Routing warm request for [%s] to Pod: %s (%s)", desiredRuntime, targetPod.Name, targetStr)
 
 	proxy := &httputil.ReverseProxy{
 		Rewrite: func(preq *httputil.ProxyRequest) {
 			preq.SetURL(targetURL)
 			preq.SetXForwarded()
 		},
+		Transport: transport,
 	}
 
-	proxy.ServeHTTP(w, r)
+	proxy.ServeHTTP(rec, r)
 }
 
 func triggerColdStart(client *http.Client, baseURL, namespace, nodeName, runtime string) (string, error) {
@@ -137,15 +186,6 @@ func triggerColdStart(client *http.Client, baseURL, namespace, nodeName, runtime
 		"imagePullPolicy": "IfNotPresent",
 		"ports": []map[string]any{
 			{"containerPort": containerPort},
-		},
-		"readinessProbe": map[string]any{
-			"httpGet": map[string]any{
-				"path": "/",
-				"port": containerPort,
-			},
-			"initialDelaySeconds": 0,
-			"periodSeconds":       1,
-			"successThreshold":    1,
 		},
 	}
 
@@ -236,4 +276,19 @@ func (t *coldStartTransport) RoundTrip(req *http.Request) (*http.Response, error
 	}
 
 	return nil, err
+}
+
+func (b *SmartBroker) recordRequestLog(entry brokerLogEntry) {
+	line, err := json.Marshal(entry)
+	if err != nil {
+		log.Printf("failed to marshal timing log: %v", err)
+		return
+	}
+
+	b.logMu.Lock()
+	defer b.logMu.Unlock()
+
+	if b.logWriter != nil {
+		_, _ = fmt.Fprintf(b.logWriter, "%s\n", line)
+	}
 }

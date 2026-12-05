@@ -44,12 +44,8 @@ func main() {
 
 	go startPodWatcher(context.Background(), client, baseURL, notifier)
 
-	broker := &SmartBroker{
-		cache:    cache,
-		notifier: notifier,
-		client:   client,
-		baseURL:  baseURL,
-	}
+	broker, _ := NewSmartBroker(cache, notifier, client, baseURL, "logs.log")
+	defer broker.Close()
 
 	log.Printf("Smart Broker proxy listening on http://localhost:8081")
 	if err := http.ListenAndServe(":8081", broker); err != nil {

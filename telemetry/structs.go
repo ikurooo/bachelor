@@ -1,5 +1,7 @@
 package main
 
+import "net/http"
+
 type Topology struct {
 	Nodes           map[string]Node
 	WarmPods        map[string][]ActivePod
@@ -68,4 +70,26 @@ type PodStatus struct {
 type PodCondition struct {
 	Type   string `json:"type"`
 	Status string `json:"status"`
+}
+
+type statusRecorder struct {
+	http.ResponseWriter
+	statusCode int
+}
+
+func (sr *statusRecorder) WriteHeader(code int) {
+	sr.statusCode = code
+	sr.ResponseWriter.WriteHeader(code)
+}
+
+type brokerLogEntry struct {
+	Timestamp  string  `json:"timestamp"`
+	Method     string  `json:"method"`
+	Path       string  `json:"path"`
+	BytesIn    int64   `json:"bytes_in"`
+	Runtime    string  `json:"runtime"`
+	StartMode  string  `json:"start_mode"`
+	PodName    string  `json:"pod_name"`
+	Status     int     `json:"status"`
+	DurationMs float64 `json:"duration_ms"`
 }
