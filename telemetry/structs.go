@@ -63,9 +63,35 @@ type PodSpec struct {
 }
 
 type PodStatus struct {
-	Phase      string         `json:"phase"`
-	PodIP      string         `json:"podIP"`
-	Conditions []PodCondition `json:"conditions"`
+	Phase             string            `json:"phase"`
+	Reason            string            `json:"reason"`
+	Message           string            `json:"message"`
+	PodIP             string            `json:"podIP"`
+	Conditions        []PodCondition    `json:"conditions"`
+	ContainerStatuses []ContainerStatus `json:"containerStatuses"`
+}
+
+type ContainerStatus struct {
+	Name  string         `json:"name"`
+	Ready bool           `json:"ready"`
+	State ContainerState `json:"state"`
+}
+
+type ContainerState struct {
+	Waiting    *ContainerStateDetail `json:"waiting"`
+	Terminated *ContainerStateDetail `json:"terminated"`
+}
+
+type ContainerStateDetail struct {
+	Reason   string `json:"reason"`
+	Message  string `json:"message"`
+	ExitCode int    `json:"exitCode"`
+}
+
+// PodEvent is delivered to a cold-start waiter: either a routable IP or a startup failure.
+type PodEvent struct {
+	IP  string
+	Err error
 }
 
 type PodCondition struct {

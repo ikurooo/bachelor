@@ -3,6 +3,7 @@ package main
 import (
 	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"log"
 	"net/http"
@@ -47,6 +48,7 @@ func startPodWatcher(ctx context.Context, client *http.Client, baseURL string, c
 		}
 
 		cache.ResetWarmPods()
+		log.Printf("Pod watch connected (%s)", brokerPodLabelSelector)
 
 		// json.Decoder instead of bufio.Scanner: pod objects with managedFields can exceed
 		// Scanner's 64KB token limit, which would silently kill the stream.
@@ -72,15 +74,48 @@ func startPodWatcher(ctx context.Context, client *http.Client, baseURL string, c
 			active, routable := toActivePod(pod)
 			if event.Type == "DELETED" || !routable {
 				cache.RemoveWarmPod(pod.Metadata.Name)
+				if event.Type != "DELETED" {
+					if reason := startupFailure(pod); reason != "" {
+						notifier.Publish(pod.Metadata.Name, PodEvent{Err: errors.New(reason)})
+					}
+				}
 				continue
 			}
 
 			cache.UpsertWarmPod(active)
-			notifier.Publish(active.Name, active.IP)
+			notifier.Publish(active.Name, PodEvent{IP: active.IP})
 		}
 		resp.Body.Close()
 		time.Sleep(100 * time.Millisecond)
 	}
+}
+
+// Waiting reasons that will not resolve on their own within a cold-start window.
+var fatalWaitingReasons = map[string]bool{
+	"ErrImagePull":               true,
+	"ImagePullBackOff":           true,
+	"ErrImageNeverPull":          true,
+	"InvalidImageName":           true,
+	"CrashLoopBackOff":           true,
+	"CreateContainerError":       true,
+	"CreateContainerConfigError": true,
+	"RunContainerError":          true,
+}
+
+// startupFailure returns a human-readable reason if the pod can no longer become ready.
+func startupFailure(item PodItems) string {
+	if item.Status.Phase == "Failed" {
+		return fmt.Sprintf("pod failed: %s %s", item.Status.Reason, item.Status.Message)
+	}
+	for _, cs := range item.Status.ContainerStatuses {
+		if w := cs.State.Waiting; w != nil && fatalWaitingReasons[w.Reason] {
+			return fmt.Sprintf("container %s: %s: %s", cs.Name, w.Reason, w.Message)
+		}
+		if t := cs.State.Terminated; t != nil {
+			return fmt.Sprintf("container %s exited (code %d): %s %s", cs.Name, t.ExitCode, t.Reason, t.Message)
+		}
+	}
+	return ""
 }
 
 // toActivePod reports whether a pod can receive traffic: Running, has an IP,

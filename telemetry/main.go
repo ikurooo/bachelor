@@ -13,6 +13,8 @@ import (
 
 func main() {
 	k8sURL := flag.String("k8s", "http://localhost:8001", "Kubernetes API endpoint")
+	flag.StringVar(&spinImage, "spin-image", spinImage, "Image used for spin cold starts")
+	flag.StringVar(&runcImage, "runc-image", runcImage, "Image used for runc cold starts")
 	flag.Parse()
 
 	client := &http.Client{Timeout: 0}

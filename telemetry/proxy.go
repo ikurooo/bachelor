@@ -56,11 +56,17 @@ func (b *SmartBroker) Close() error {
 	return nil
 }
 
+// Overridable via -spin-image / -runc-image flags in main.
+var (
+	spinImage = "ttl.sh/hello-spin:24h"
+	runcImage = "docker.io/library/rust-native:latest"
+)
+
 func runtimeConfig(runtime string) (image string, port int) {
 	if runtime == "runc" {
-		return "docker.io/library/rust-native:latest", 3000
+		return runcImage, 3000
 	}
-	return "ttl.sh/hello-spin:24h", 80
+	return spinImage, 80
 }
 
 func (b *SmartBroker) ServeHTTP(w http.ResponseWriter, r *http.Request) {
@@ -141,9 +147,17 @@ func (b *SmartBroker) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		var podIP string
 		select {
 		case <-waitCtx.Done():
-			http.Error(rec, "504 - Gateway Timeout: Cold start took too long", http.StatusGatewayTimeout)
+			diag := diagnosePod(b.client, b.baseURL, "default", podName)
+			log.Printf("Cold start of [%s] timed out after 15s: %s", podName, diag)
+			http.Error(rec, "504 - Gateway Timeout: Cold start took too long: "+diag, http.StatusGatewayTimeout)
 			return
-		case podIP = <-podReadyChan:
+		case ev := <-podReadyChan:
+			if ev.Err != nil {
+				log.Printf("Cold start of [%s] failed: %v", podName, ev.Err)
+				http.Error(rec, "502 - Cold start failed: "+ev.Err.Error(), http.StatusBadGateway)
+				return
+			}
+			podIP = ev.IP
 			log.Printf("Received instant pod IP via Watch stream: [%s]", podIP)
 		}
 
@@ -245,6 +259,56 @@ func triggerColdStart(client *http.Client, baseURL, namespace, nodeName, runtime
 	}
 
 	return nil
+}
+
+// diagnosePod summarises why a cold-start pod is not ready: its phase, container states
+// and the latest Warning event (sandbox/shim/CNI failures only show up as events).
+func diagnosePod(client *http.Client, baseURL, namespace, podName string) string {
+	ctx, cancel := context.WithTimeout(context.Background(), 3*time.Second)
+	defer cancel()
+
+	summary := "pod not found"
+	podURL := fmt.Sprintf("%s/api/v1/namespaces/%s/pods/%s", baseURL, namespace, podName)
+	if body, err := doRequest(ctx, client, podURL, ""); err == nil {
+		var pod PodItems
+		if json.Unmarshal(body, &pod) == nil {
+			summary = fmt.Sprintf("phase=%s ip=%q", pod.Status.Phase, pod.Status.PodIP)
+			for _, c := range pod.Status.Conditions {
+				summary += fmt.Sprintf(" %s=%s", c.Type, c.Status)
+			}
+			for _, cs := range pod.Status.ContainerStatuses {
+				if w := cs.State.Waiting; w != nil {
+					summary += fmt.Sprintf(" container[%s]=waiting(%s: %s)", cs.Name, w.Reason, w.Message)
+				}
+				if t := cs.State.Terminated; t != nil {
+					summary += fmt.Sprintf(" container[%s]=terminated(%s, code %d)", cs.Name, t.Reason, t.ExitCode)
+				}
+			}
+		}
+	} else {
+		summary = fmt.Sprintf("could not fetch pod: %v", err)
+	}
+
+	eventsURL := fmt.Sprintf("%s/api/v1/namespaces/%s/events?fieldSelector=%s",
+		baseURL, namespace, url.QueryEscape("involvedObject.name="+podName))
+	if body, err := doRequest(ctx, client, eventsURL, ""); err == nil {
+		var events struct {
+			Items []struct {
+				Type    string `json:"type"`
+				Reason  string `json:"reason"`
+				Message string `json:"message"`
+			} `json:"items"`
+		}
+		if json.Unmarshal(body, &events) == nil {
+			for i := len(events.Items) - 1; i >= 0; i-- {
+				if e := events.Items[i]; e.Type == "Warning" {
+					summary += fmt.Sprintf(" | last warning: %s: %s", e.Reason, e.Message)
+					break
+				}
+			}
+		}
+	}
+	return summary
 }
 
 type coldStartTransport struct {
