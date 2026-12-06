@@ -52,8 +52,9 @@ type PodItems struct {
 }
 
 type PodMetadata struct {
-	Name      string `json:"name"`
-	Namespace string `json:"namespace"`
+	Name              string `json:"name"`
+	Namespace         string `json:"namespace"`
+	DeletionTimestamp string `json:"deletionTimestamp,omitempty"`
 }
 
 type PodSpec struct {

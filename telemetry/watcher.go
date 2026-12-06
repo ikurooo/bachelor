@@ -1,16 +1,25 @@
 package main
 
 import (
-	"bufio"
 	"context"
 	"encoding/json"
 	"fmt"
 	"log"
 	"net/http"
+	"net/url"
 	"time"
 )
 
-func startPodWatcher(ctx context.Context, client *http.Client, baseURL string, notifier *PodNotifier) {
+// Only pods created for the broker are routable. Without this, unrelated pods in the
+// namespace (e.g. the direct baseline's pods) would be treated as warm targets.
+const brokerPodLabelSelector = "app=benchmark-app"
+
+// startPodWatcher is the single source of truth for warm pods. Every (re)connect without
+// a resourceVersion replays the current state as ADDED events, so we reset and rebuild.
+func startPodWatcher(ctx context.Context, client *http.Client, baseURL string, cache *CacheStore, notifier *PodNotifier) {
+	watchURL := fmt.Sprintf("%s/api/v1/namespaces/default/pods?watch=true&labelSelector=%s",
+		baseURL, url.QueryEscape(brokerPodLabelSelector))
+
 	for {
 		select {
 		case <-ctx.Done():
@@ -18,8 +27,7 @@ func startPodWatcher(ctx context.Context, client *http.Client, baseURL string, n
 		default:
 		}
 
-		watchURL := fmt.Sprintf("%s/api/v1/namespaces/default/pods?watch=true", baseURL)
-		req, err := http.NewRequestWithContext(ctx, "GET", watchURL, nil)
+		req, err := http.NewRequestWithContext(ctx, http.MethodGet, watchURL, nil)
 		if err != nil {
 			time.Sleep(2 * time.Second)
 			continue
@@ -31,38 +39,79 @@ func startPodWatcher(ctx context.Context, client *http.Client, baseURL string, n
 			time.Sleep(2 * time.Second)
 			continue
 		}
+		if resp.StatusCode != http.StatusOK {
+			resp.Body.Close()
+			log.Printf("Watch returned status %d, reconnecting in 2s", resp.StatusCode)
+			time.Sleep(2 * time.Second)
+			continue
+		}
 
-		// Kubernetes watch streams are chunked JSON lines
-		scanner := bufio.NewScanner(resp.Body)
-		for scanner.Scan() {
-			line := scanner.Bytes()
+		cache.ResetWarmPods()
 
+		// json.Decoder instead of bufio.Scanner: pod objects with managedFields can exceed
+		// Scanner's 64KB token limit, which would silently kill the stream.
+		dec := json.NewDecoder(resp.Body)
+		for {
 			var event struct {
 				Type   string   `json:"type"`
 				Object PodItems `json:"object"`
 			}
-
-			if err := json.Unmarshal(line, &event); err != nil {
+			if err := dec.Decode(&event); err != nil {
+				log.Printf("Watch stream ended: %v", err)
+				break
+			}
+			if event.Type == "ERROR" {
+				log.Printf("Watch returned ERROR event, reconnecting")
+				break
+			}
+			if event.Type == "BOOKMARK" {
 				continue
 			}
 
-			// We only care about modified/added pods that are running and ready
 			pod := event.Object
-			if pod.Status.Phase == "Running" && pod.Status.PodIP != "" {
-				isReady := false
-				for _, cond := range pod.Status.Conditions {
-					if cond.Type == "Ready" && cond.Status == "True" {
-						isReady = true
-						break
-					}
-				}
-
-				if isReady {
-					notifier.Publish(pod.Metadata.Name, pod.Status.PodIP)
-				}
+			active, routable := toActivePod(pod)
+			if event.Type == "DELETED" || !routable {
+				cache.RemoveWarmPod(pod.Metadata.Name)
+				continue
 			}
+
+			cache.UpsertWarmPod(active)
+			notifier.Publish(active.Name, active.IP)
 		}
 		resp.Body.Close()
-		time.Sleep(1 * time.Second)
+		time.Sleep(100 * time.Millisecond)
 	}
+}
+
+// toActivePod reports whether a pod can receive traffic: Running, has an IP,
+// Ready=True and is not terminating.
+func toActivePod(item PodItems) (ActivePod, bool) {
+	if item.Metadata.DeletionTimestamp != "" {
+		return ActivePod{}, false
+	}
+	if item.Status.Phase != "Running" || item.Status.PodIP == "" {
+		return ActivePod{}, false
+	}
+
+	isReady := false
+	for _, cond := range item.Status.Conditions {
+		if cond.Type == "Ready" && cond.Status == "True" {
+			isReady = true
+			break
+		}
+	}
+	if !isReady {
+		return ActivePod{}, false
+	}
+
+	runtime := item.Spec.Runtime
+	if runtime == "" {
+		runtime = "runc"
+	}
+
+	return ActivePod{
+		Name:    item.Metadata.Name,
+		IP:      item.Status.PodIP,
+		Runtime: runtime,
+	}, true
 }

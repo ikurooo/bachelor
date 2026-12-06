@@ -122,17 +122,17 @@ func (b *SmartBroker) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		targetNodeName := eligibleNodes[0]
 		log.Printf("Selected compatible node [%s] for cold-starting [%s]", targetNodeName, desiredRuntime)
 
-		createdPodName, err := triggerColdStart(b.client, b.baseURL, "default", targetNodeName, desiredRuntime)
-		if err != nil {
+		podName = fmt.Sprintf("cold-%s-%d", desiredRuntime, time.Now().UnixNano())
+
+		// Subscribe before creating the pod so a fast Ready event cannot be missed.
+		podReadyChan := b.notifier.Subscribe(podName)
+		defer b.notifier.Unsubscribe(podName, podReadyChan)
+
+		if err := triggerColdStart(b.client, b.baseURL, "default", targetNodeName, desiredRuntime, podName); err != nil {
 			log.Printf("Failed to trigger cold start pod: %v", err)
 			http.Error(rec, "503 - Failed to trigger cold start", http.StatusServiceUnavailable)
 			return
 		}
-		podName = createdPodName
-
-		podReadyChan := b.notifier.Subscribe(podName)
-		defer b.notifier.Unsubscribe(podName, podReadyChan)
-
 		log.Printf("Subscribed to watch stream for cold-start pod [%s]. Waiting for ready event...", podName)
 
 		waitCtx, cancel := context.WithTimeout(r.Context(), 15*time.Second)
@@ -176,8 +176,7 @@ func (b *SmartBroker) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	proxy.ServeHTTP(rec, r)
 }
 
-func triggerColdStart(client *http.Client, baseURL, namespace, nodeName, runtime string) (string, error) {
-	podName := fmt.Sprintf("cold-%s-%d", runtime, time.Now().UnixNano())
+func triggerColdStart(client *http.Client, baseURL, namespace, nodeName, runtime, podName string) error {
 	image, containerPort := runtimeConfig(runtime)
 
 	containerSpec := map[string]any{
@@ -223,29 +222,29 @@ func triggerColdStart(client *http.Client, baseURL, namespace, nodeName, runtime
 
 	payload, err := json.Marshal(podManifest)
 	if err != nil {
-		return "", err
+		return err
 	}
 
 	reqURL := fmt.Sprintf("%s/api/v1/namespaces/%s/pods", baseURL, namespace)
 
 	req, err := http.NewRequest("POST", reqURL, bytes.NewBuffer(payload))
 	if err != nil {
-		return "", err
+		return err
 	}
 	req.Header.Set("Content-Type", "application/json")
 
 	resp, err := client.Do(req)
 	if err != nil {
-		return "", err
+		return err
 	}
 	defer resp.Body.Close()
 
 	if resp.StatusCode != http.StatusCreated && resp.StatusCode != http.StatusOK {
 		bodyBytes, _ := io.ReadAll(resp.Body)
-		return "", fmt.Errorf("kubernetes rejected pod creation (status %d): %s", resp.StatusCode, string(bodyBytes))
+		return fmt.Errorf("kubernetes rejected pod creation (status %d): %s", resp.StatusCode, string(bodyBytes))
 	}
 
-	return podName, nil
+	return nil
 }
 
 type coldStartTransport struct {

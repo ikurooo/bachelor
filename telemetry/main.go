@@ -13,17 +13,19 @@ import (
 
 func main() {
 	k8sURL := flag.String("k8s", "http://localhost:8001", "Kubernetes API endpoint")
+	flag.Parse()
+
 	client := &http.Client{Timeout: 0}
 	cache := NewCacheStore()
 	notifier := NewPodNotifier()
-	baseURL := "http://localhost:8001"
+	baseURL := *k8sURL
 
 	go func() {
 		ticker := time.NewTicker(5 * time.Second)
 		defer ticker.Stop()
 
 		initialCtx, cancelInitial := context.WithTimeout(context.Background(), 4*time.Second)
-		if err := syncClusterTopology(initialCtx, client, *k8sURL, cache); err != nil {
+		if err := syncClusterTopology(initialCtx, client, baseURL, cache); err != nil {
 			log.Printf("Initial sync failed: %v", err)
 		}
 		cancelInitial()
@@ -31,7 +33,7 @@ func main() {
 		for range ticker.C {
 			syncCtx, cancelSync := context.WithTimeout(context.Background(), 4*time.Second)
 
-			err := syncClusterTopology(syncCtx, client, *k8sURL, cache)
+			err := syncClusterTopology(syncCtx, client, baseURL, cache)
 			if err != nil {
 				log.Printf("Cluster sync error: %v", err)
 			} else {
@@ -42,9 +44,12 @@ func main() {
 		}
 	}()
 
-	go startPodWatcher(context.Background(), client, baseURL, notifier)
+	go startPodWatcher(context.Background(), client, baseURL, cache, notifier)
 
-	broker, _ := NewSmartBroker(cache, notifier, client, baseURL, "logs.log")
+	broker, err := NewSmartBroker(cache, notifier, client, baseURL, "logs.log")
+	if err != nil {
+		log.Fatalf("Failed to create broker: %v", err)
+	}
 	defer broker.Close()
 
 	log.Printf("Smart Broker proxy listening on http://localhost:8081")
@@ -117,7 +122,7 @@ func syncClusterTopology(ctx context.Context, client *http.Client, baseURL strin
 
 	newTopology := buildTopology(res, podInfo)
 
-	cache.Update(newTopology)
+	cache.UpdateNodes(newTopology.Nodes, newTopology.CompatibleNodes)
 
 	return nil
 }
@@ -144,39 +149,16 @@ func buildTopology(rawNodes NodeInfo, rawPods PodInfo) Topology {
 	}
 
 	for _, item := range rawPods.Items {
-		// Filter: Must be Running and have an assigned IP
-		if item.Status.Phase != "Running" || item.Status.PodIP == "" {
+		activePod, ok := toActivePod(item)
+		if !ok {
 			continue
-		}
-
-		// Filter: Must be fully Ready
-		isReady := false
-		for _, cond := range item.Status.Conditions {
-			if cond.Type == "Ready" && cond.Status == "True" {
-				isReady = true
-				break
-			}
-		}
-		if !isReady {
-			continue
-		}
-
-		runtime := item.Spec.Runtime
-		if runtime == "" {
-			runtime = "runc"
-		}
-
-		activePod := ActivePod{
-			Name:    item.Metadata.Name,
-			IP:      item.Status.PodIP,
-			Runtime: runtime,
 		}
 
 		nodeName := item.Spec.NodeName
 		if node, exists := nodesMap[nodeName]; exists {
 			node.Pods = append(node.Pods, activePod)
 			nodesMap[nodeName] = node
-			warmPodsMap[runtime] = append(warmPodsMap[runtime], activePod)
+			warmPodsMap[activePod.Runtime] = append(warmPodsMap[activePod.Runtime], activePod)
 		}
 	}
 
