@@ -2,22 +2,26 @@ package main
 
 import "net/http"
 
+const (
+	appLabelValue = "benchmark-app"
+	roleLabel     = "role"
+	roleSpinHost  = "spin-host"
+	roleCold      = "cold"
+)
+
 type Topology struct {
-	Nodes           map[string]Node
-	WarmPods        map[string][]ActivePod
+	// runtime name -> routable (Running + Ready) pods
+	WarmPods map[string][]ActivePod
+	// runtime name -> nodes advertising that runtime handler
 	CompatibleNodes map[string][]string
 }
 
-type Node struct {
-	Name     string      `json:"name"`
-	Runtimes []string    `json:"runtimes"`
-	Pods     []ActivePod `json:"pods"`
-}
-
 type ActivePod struct {
-	Name    string `json:"name"`
-	IP      string `json:"ip"`
-	Runtime string `json:"runtime"`
+	Name     string `json:"name"`
+	IP       string `json:"ip"`
+	Runtime  string `json:"runtime"`
+	NodeName string `json:"node_name"`
+	Role     string `json:"role"`
 }
 
 type NodeInfo struct {
@@ -41,10 +45,6 @@ type NodeRuntimeHandlers struct {
 	Name string `json:"name"`
 }
 
-type PodInfo struct {
-	Items []PodItems `json:"items"`
-}
-
 type PodItems struct {
 	Metadata PodMetadata `json:"metadata"`
 	Spec     PodSpec     `json:"spec"`
@@ -52,9 +52,10 @@ type PodItems struct {
 }
 
 type PodMetadata struct {
-	Name              string `json:"name"`
-	Namespace         string `json:"namespace"`
-	DeletionTimestamp string `json:"deletionTimestamp,omitempty"`
+	Name              string            `json:"name"`
+	Namespace         string            `json:"namespace"`
+	Labels            map[string]string `json:"labels"`
+	DeletionTimestamp string            `json:"deletionTimestamp,omitempty"`
 }
 
 type PodSpec struct {
@@ -69,6 +70,11 @@ type PodStatus struct {
 	PodIP             string            `json:"podIP"`
 	Conditions        []PodCondition    `json:"conditions"`
 	ContainerStatuses []ContainerStatus `json:"containerStatuses"`
+}
+
+type PodCondition struct {
+	Type   string `json:"type"`
+	Status string `json:"status"`
 }
 
 type ContainerStatus struct {
@@ -88,15 +94,9 @@ type ContainerStateDetail struct {
 	ExitCode int    `json:"exitCode"`
 }
 
-// PodEvent is delivered to a cold-start waiter: either a routable IP or a startup failure.
 type PodEvent struct {
 	IP  string
 	Err error
-}
-
-type PodCondition struct {
-	Type   string `json:"type"`
-	Status string `json:"status"`
 }
 
 type statusRecorder struct {
@@ -110,13 +110,18 @@ func (sr *statusRecorder) WriteHeader(code int) {
 }
 
 type brokerLogEntry struct {
-	Timestamp  string  `json:"timestamp"`
-	Method     string  `json:"method"`
-	Path       string  `json:"path"`
-	BytesIn    int64   `json:"bytes_in"`
-	Runtime    string  `json:"runtime"`
-	StartMode  string  `json:"start_mode"`
-	PodName    string  `json:"pod_name"`
-	Status     int     `json:"status"`
+	Timestamp string `json:"timestamp"`
+	Method    string `json:"method"`
+	Path      string `json:"path"`
+	BytesIn   int64  `json:"bytes_in"`
+	Heavy     bool   `json:"heavy"`
+	Runtime   string `json:"runtime"`
+	// warm: an existing pod/host served the request (for spin this is still a fresh Wasm instance)
+	// cold: a pod had to be created first (runc per cold request, spin only when bootstrapping a host)
+	StartMode string `json:"start_mode"`
+	PodName   string `json:"pod_name"`
+	Status    int    `json:"status"`
+	// time spent choosing/creating the target before forwarding
+	RouteMs    float64 `json:"route_ms"`
 	DurationMs float64 `json:"duration_ms"`
 }

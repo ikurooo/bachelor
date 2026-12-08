@@ -15,11 +15,7 @@ type CacheStore struct {
 func NewCacheStore() *CacheStore {
 	c := &CacheStore{}
 	c.store.Store(Topology{
-		// maps the node name to (node name, available runtimes, active pods)
-		Nodes: make(map[string]Node),
-		// maps the runtime names to (pod name, pod ip, runtime)
-		WarmPods: make(map[string][]ActivePod),
-		// maps the runtime names to node names
+		WarmPods:        make(map[string][]ActivePod),
 		CompatibleNodes: make(map[string][]string),
 	})
 	return c
@@ -29,15 +25,11 @@ func (c *CacheStore) Get() Topology {
 	return c.store.Load().(Topology)
 }
 
-// UpdateNodes refreshes node-level data from the periodic sync. WarmPods is owned by
-// the watch stream and is intentionally left untouched, otherwise a slow LIST could
-// resurrect pods that the watch already saw being deleted.
-func (c *CacheStore) UpdateNodes(nodes map[string]Node, compatible map[string][]string) {
+func (c *CacheStore) UpdateNodes(compatible map[string][]string) {
 	c.mu.Lock()
 	defer c.mu.Unlock()
 
 	topo := c.Get()
-	topo.Nodes = nodes
 	topo.CompatibleNodes = compatible
 	c.store.Store(topo)
 }
@@ -51,27 +43,30 @@ func (c *CacheStore) ResetWarmPods() {
 	c.store.Store(topo)
 }
 
-func (c *CacheStore) UpsertWarmPod(pod ActivePod) {
+func (c *CacheStore) UpsertWarmPod(pod ActivePod) bool {
 	c.mu.Lock()
 	defer c.mu.Unlock()
 
 	topo := c.Get()
+	existed := containsWarmPod(topo.WarmPods, pod.Name)
 	warm := copyWarmPodsWithout(topo.WarmPods, pod.Name)
 	warm[pod.Runtime] = append(warm[pod.Runtime], pod)
 	topo.WarmPods = warm
 	c.store.Store(topo)
+	return !existed
 }
 
-func (c *CacheStore) RemoveWarmPod(name string) {
+func (c *CacheStore) RemoveWarmPod(name string) bool {
 	c.mu.Lock()
 	defer c.mu.Unlock()
 
 	topo := c.Get()
 	if !containsWarmPod(topo.WarmPods, name) {
-		return
+		return false
 	}
 	topo.WarmPods = copyWarmPodsWithout(topo.WarmPods, name)
 	c.store.Store(topo)
+	return true
 }
 
 func containsWarmPod(warm map[string][]ActivePod, name string) bool {

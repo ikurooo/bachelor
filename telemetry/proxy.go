@@ -1,7 +1,6 @@
 package main
 
 import (
-	"bytes"
 	"context"
 	"encoding/json"
 	"errors"
@@ -14,32 +13,56 @@ import (
 	"net/url"
 	"os"
 	"sync"
+	"sync/atomic"
 	"time"
 )
 
-type SmartBroker struct {
-	cache     *CacheStore
-	notifier  *PodNotifier
-	client    *http.Client
-	baseURL   string
-	logWriter io.Writer
-	logCloser io.Closer
-	logMu     sync.Mutex
+const (
+	payloadThreshold = 500 * 1024
+	readyTimeout     = 15 * time.Second
+)
+
+type routeError struct {
+	status int
+	msg    string
 }
 
-func NewSmartBroker(cache *CacheStore, notifier *PodNotifier, client *http.Client, baseURL, logPath string) (*SmartBroker, error) {
+func (e *routeError) Error() string { return e.msg }
+
+type SmartBroker struct {
+	kube      *KubeClient
+	cache     *CacheStore
+	notifier  *PodNotifier
+	hosts     *SpinHostManager
+	runcImage string
+	preferWarmRunc bool
+	transport      http.RoundTripper
+	rr             atomic.Uint64
+	logWriter      io.Writer
+	logCloser      io.Closer
+	logMu          sync.Mutex
+}
+
+func NewSmartBroker(kube *KubeClient, cache *CacheStore, notifier *PodNotifier, hosts *SpinHostManager, runcImage, logPath string, preferWarmRunc bool) (*SmartBroker, error) {
 	f, err := os.OpenFile(logPath, os.O_CREATE|os.O_WRONLY|os.O_APPEND, 0644)
 	if err != nil {
 		return nil, fmt.Errorf("open log file %q: %w", logPath, err)
 	}
 
+	transport := http.DefaultTransport.(*http.Transport).Clone()
+	transport.MaxIdleConns = 1024
+	transport.MaxIdleConnsPerHost = 256
+
 	return &SmartBroker{
-		cache:     cache,
-		notifier:  notifier,
-		client:    client,
-		baseURL:   baseURL,
-		logWriter: f,
-		logCloser: f,
+		kube:           kube,
+		cache:          cache,
+		notifier:       notifier,
+		hosts:          hosts,
+		runcImage:      runcImage,
+		preferWarmRunc: preferWarmRunc,
+		transport:      transport,
+		logWriter:      f,
+		logCloser:      f,
 	}, nil
 }
 
@@ -56,127 +79,97 @@ func (b *SmartBroker) Close() error {
 	return nil
 }
 
-// Overridable via -spin-image / -runc-image flags in main.
-var (
-	spinImage = "ttl.sh/hello-spin:24h"
-	runcImage = "docker.io/library/rust-native:latest"
-)
+type routeDecision struct {
+	runtime string
+	heavy   bool
+	warm    *ActivePod
+}
 
-func runtimeConfig(runtime string) (image string, port int) {
-	if runtime == "runc" {
-		return runcImage, 3000
+// selectRuntime is the routing policy, in order:
+//  1. A ready runc pod exists -> runc (native is faster per request, and the pod costs nothing extra).
+//  2. Heavy request           -> runc, cold-starting a pod (needs a native container).
+//  3. Otherwise               -> spin: a fresh Wasm instance in the warm Spin host.
+func (b *SmartBroker) selectRuntime(r *http.Request) routeDecision {
+	heavy := r.ContentLength > payloadThreshold || r.URL.Query().Get("heavy") == "true"
+
+	if b.preferWarmRunc {
+		if pod, ok := b.pickWarm("runc"); ok {
+			return routeDecision{runtime: "runc", heavy: heavy, warm: &pod}
+		}
 	}
-	return spinImage, 80
+
+	runtime := "spin"
+	if heavy {
+		runtime = "runc"
+	}
+	if pod, ok := b.pickWarm(runtime); ok {
+		return routeDecision{runtime: runtime, heavy: heavy, warm: &pod}
+	}
+	return routeDecision{runtime: runtime, heavy: heavy}
 }
 
 func (b *SmartBroker) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	startTime := time.Now()
-	rec := &statusRecorder{
-		ResponseWriter: w,
-		statusCode:     http.StatusOK,
-	}
+	rec := &statusRecorder{ResponseWriter: w, statusCode: http.StatusOK}
 
-	startMode := "warm"
-	podName := ""
-	desiredRuntime := "spin"
+	decision := b.selectRuntime(r)
+	runtime := decision.runtime
+	var (
+		target    ActivePod
+		startMode string
+		routeTime time.Duration
+	)
 
 	defer func() {
-		elapsed := time.Since(startTime)
 		b.recordRequestLog(brokerLogEntry{
 			Timestamp:  startTime.UTC().Format(time.RFC3339Nano),
 			Method:     r.Method,
 			Path:       r.URL.RequestURI(),
 			BytesIn:    r.ContentLength,
-			Runtime:    desiredRuntime,
+			Heavy:      decision.heavy,
+			Runtime:    runtime,
 			StartMode:  startMode,
-			PodName:    podName,
+			PodName:    target.Name,
 			Status:     rec.statusCode,
-			DurationMs: float64(elapsed.Microseconds()) / 1000.0,
+			RouteMs:    ms(routeTime),
+			DurationMs: ms(time.Since(startTime)),
 		})
 	}()
 
-	topo := b.cache.Get()
-
-	const payloadThreshold = 500 * 1024
-	if r.ContentLength > payloadThreshold || r.URL.Query().Get("heavy") == "true" {
-		desiredRuntime = "runc"
-		log.Printf("Payload size (%d bytes) exceeds threshold. Routing to Docker (runc)", r.ContentLength)
-	} else {
-		log.Printf("Payload size (%d bytes) is lightweight. Routing to Spin Wasm (spin)", r.ContentLength)
+	port := runcPort
+	if runtime == "spin" {
+		port = spinPort
 	}
 
-	_, targetPort := runtimeConfig(desiredRuntime)
-
-	var targetPod *ActivePod
-	if warmPods, exists := topo.WarmPods[desiredRuntime]; exists && len(warmPods) > 0 {
-		targetPod = &warmPods[0]
+	var err error
+	switch {
+	case decision.warm != nil:
+		target, startMode = *decision.warm, "warm"
+	case runtime == "spin":
+		target, startMode, err = b.startSpinHost(r.Context())
+	default:
+		target, startMode, err = b.coldStartRunc(r.Context())
 	}
+	routeTime = time.Since(startTime)
 
-	var targetStr string
-	var transport http.RoundTripper = http.DefaultTransport
+	rec.Header().Set("X-Smart-Runtime", runtime)
+	rec.Header().Set("X-Smart-Start-Mode", startMode)
 
-	if targetPod == nil {
-		startMode = "cold"
-		log.Printf("No warm instance found for runtime: [%s]. Initiating event-driven cold start...", desiredRuntime)
-
-		eligibleNodes := topo.CompatibleNodes[desiredRuntime]
-		if len(eligibleNodes) == 0 {
-			http.Error(rec, fmt.Sprintf("503 - No cluster nodes support runtime: %s", desiredRuntime), http.StatusServiceUnavailable)
-			return
-		}
-
-		targetNodeName := eligibleNodes[0]
-		log.Printf("Selected compatible node [%s] for cold-starting [%s]", targetNodeName, desiredRuntime)
-
-		podName = fmt.Sprintf("cold-%s-%d", desiredRuntime, time.Now().UnixNano())
-
-		// Subscribe before creating the pod so a fast Ready event cannot be missed.
-		podReadyChan := b.notifier.Subscribe(podName)
-		defer b.notifier.Unsubscribe(podName, podReadyChan)
-
-		if err := triggerColdStart(b.client, b.baseURL, "default", targetNodeName, desiredRuntime, podName); err != nil {
-			log.Printf("Failed to trigger cold start pod: %v", err)
-			http.Error(rec, "503 - Failed to trigger cold start", http.StatusServiceUnavailable)
-			return
-		}
-		log.Printf("Subscribed to watch stream for cold-start pod [%s]. Waiting for ready event...", podName)
-
-		waitCtx, cancel := context.WithTimeout(r.Context(), 15*time.Second)
-		defer cancel()
-
-		var podIP string
-		select {
-		case <-waitCtx.Done():
-			diag := diagnosePod(b.client, b.baseURL, "default", podName)
-			log.Printf("Cold start of [%s] timed out after 15s: %s", podName, diag)
-			http.Error(rec, "504 - Gateway Timeout: Cold start took too long: "+diag, http.StatusGatewayTimeout)
-			return
-		case ev := <-podReadyChan:
-			if ev.Err != nil {
-				log.Printf("Cold start of [%s] failed: %v", podName, ev.Err)
-				http.Error(rec, "502 - Cold start failed: "+ev.Err.Error(), http.StatusBadGateway)
-				return
-			}
-			podIP = ev.IP
-			log.Printf("Received instant pod IP via Watch stream: [%s]", podIP)
-		}
-
-		targetStr = fmt.Sprintf("http://%s:%d", podIP, targetPort)
-		transport = &coldStartTransport{
-			transport: http.DefaultTransport,
-		}
-		log.Printf("Routing queued request for [%s] to freshly warmed Pod at: [%s]", desiredRuntime, targetStr)
-	} else {
-		startMode = "warm"
-		podName = targetPod.Name
-		targetStr = fmt.Sprintf("http://%s:%d", targetPod.IP, targetPort)
-		log.Printf("Routing warm request for [%s] to Pod: %s (%s)", desiredRuntime, targetPod.Name, targetStr)
-	}
-
-	targetURL, err := url.Parse(targetStr)
 	if err != nil {
-		http.Error(rec, "Internal proxy error parsing target IP", http.StatusInternalServerError)
+		var re *routeError
+		if !errors.As(err, &re) {
+			re = &routeError{status: http.StatusBadGateway, msg: err.Error()}
+		}
+		log.Printf("Routing %s request failed: %s", runtime, re.msg)
+		http.Error(rec, re.msg, re.status)
 		return
+	}
+
+	targetURL := &url.URL{Scheme: "http", Host: net.JoinHostPort(target.IP, fmt.Sprint(port))}
+	transport := b.transport
+	if startMode == "cold" {
+		log.Printf("Routing %s request to freshly started pod [%s] (%s)", runtime, target.Name, targetURL.Host)
+		transport = &coldStartTransport{transport: b.transport}
 	}
 
 	proxy := &httputil.ReverseProxy{
@@ -186,139 +179,101 @@ func (b *SmartBroker) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		},
 		Transport: transport,
 	}
-
 	proxy.ServeHTTP(rec, r)
 }
 
-func triggerColdStart(client *http.Client, baseURL, namespace, nodeName, runtime, podName string) error {
-	image, containerPort := runtimeConfig(runtime)
+// startSpinHost is only reached when no Spin host is ready (e.g. first request after startup).
+// Once the host is up, every later request is served warm by selectRuntime.
+func (b *SmartBroker) startSpinHost(ctx context.Context) (ActivePod, string, error) {
+	nodes := b.cache.Get().CompatibleNodes["spin"]
+	if len(nodes) == 0 {
+		return ActivePod{}, "", &routeError{http.StatusServiceUnavailable, "503 - No cluster nodes support runtime: spin"}
+	}
+	node := nodes[0]
+	name := spinHostName(node)
 
-	containerSpec := map[string]any{
-		"name":            "app",
-		"image":           image,
-		"imagePullPolicy": "IfNotPresent",
-		"ports": []map[string]any{
-			{"containerPort": containerPort},
-		},
+	ch := b.notifier.Subscribe(name)
+	defer b.notifier.Unsubscribe(name, ch)
+
+	if pod, ok := b.pickWarm("spin"); ok {
+		return pod, "warm", nil
 	}
 
-	if runtime != "runc" {
-		containerSpec["command"] = []string{"/"}
-		containerSpec["env"] = []map[string]string{
-			{
-				"name":  "SPIN_HTTP_LISTEN_ADDR",
-				"value": fmt.Sprintf("0.0.0.0:%d", containerPort),
-			},
-		}
+	log.Printf("No ready Spin host, bootstrapping [%s] on node [%s]", name, node)
+	if err := b.hosts.Ensure(ctx, node); err != nil {
+		return ActivePod{}, "", &routeError{http.StatusServiceUnavailable, "503 - Failed to start Spin host: " + err.Error()}
 	}
 
-	podSpec := map[string]any{
-		"nodeName":   nodeName,
-		"containers": []map[string]any{containerSpec},
-	}
-
-	if runtime != "runc" {
-		podSpec["runtimeClassName"] = runtime
-	}
-
-	podManifest := map[string]any{
-		"apiVersion": "v1",
-		"kind":       "Pod",
-		"metadata": map[string]any{
-			"name":      podName,
-			"namespace": namespace,
-			"labels": map[string]string{
-				"app": "benchmark-app",
-			},
-		},
-		"spec": podSpec,
-	}
-
-	payload, err := json.Marshal(podManifest)
+	ip, err := b.waitReady(ctx, name, ch)
 	if err != nil {
-		return err
+		return ActivePod{}, "", err
 	}
-
-	reqURL := fmt.Sprintf("%s/api/v1/namespaces/%s/pods", baseURL, namespace)
-
-	req, err := http.NewRequest("POST", reqURL, bytes.NewBuffer(payload))
-	if err != nil {
-		return err
-	}
-	req.Header.Set("Content-Type", "application/json")
-
-	resp, err := client.Do(req)
-	if err != nil {
-		return err
-	}
-	defer resp.Body.Close()
-
-	if resp.StatusCode != http.StatusCreated && resp.StatusCode != http.StatusOK {
-		bodyBytes, _ := io.ReadAll(resp.Body)
-		return fmt.Errorf("kubernetes rejected pod creation (status %d): %s", resp.StatusCode, string(bodyBytes))
-	}
-
-	return nil
+	return ActivePod{Name: name, IP: ip, Runtime: "spin", NodeName: node, Role: roleSpinHost}, "cold", nil
 }
 
-// diagnosePod summarises why a cold-start pod is not ready: its phase, container states
-// and the latest Warning event (sandbox/shim/CNI failures only show up as events).
-func diagnosePod(client *http.Client, baseURL, namespace, podName string) string {
-	ctx, cancel := context.WithTimeout(context.Background(), 3*time.Second)
+// coldStartRunc creates a new runc pod; only reached when selectRuntime found no ready runc pod.
+func (b *SmartBroker) coldStartRunc(ctx context.Context) (ActivePod, string, error) {
+	nodes := b.cache.Get().CompatibleNodes["runc"]
+	if len(nodes) == 0 {
+		return ActivePod{}, "", &routeError{http.StatusServiceUnavailable, "503 - No cluster nodes support runtime: runc"}
+	}
+	node := nodes[0]
+	name := fmt.Sprintf("cold-runc-%d", time.Now().UnixNano())
+
+	ch := b.notifier.Subscribe(name)
+	defer b.notifier.Unsubscribe(name, ch)
+
+	if err := b.kube.createPod(ctx, runcColdManifest(name, b.kube.namespace, node, b.runcImage)); err != nil {
+		return ActivePod{}, "", &routeError{http.StatusServiceUnavailable, "503 - Failed to trigger cold start: " + err.Error()}
+	}
+
+	ip, err := b.waitReady(ctx, name, ch)
+	if err != nil {
+		return ActivePod{Name: name}, "", err
+	}
+	return ActivePod{Name: name, IP: ip, Runtime: "runc", NodeName: node, Role: roleCold}, "cold", nil
+}
+
+func (b *SmartBroker) waitReady(ctx context.Context, name string, ch chan PodEvent) (string, error) {
+	waitCtx, cancel := context.WithTimeout(ctx, readyTimeout)
 	defer cancel()
 
-	summary := "pod not found"
-	podURL := fmt.Sprintf("%s/api/v1/namespaces/%s/pods/%s", baseURL, namespace, podName)
-	if body, err := doRequest(ctx, client, podURL, ""); err == nil {
-		var pod PodItems
-		if json.Unmarshal(body, &pod) == nil {
-			summary = fmt.Sprintf("phase=%s ip=%q", pod.Status.Phase, pod.Status.PodIP)
-			for _, c := range pod.Status.Conditions {
-				summary += fmt.Sprintf(" %s=%s", c.Type, c.Status)
-			}
-			for _, cs := range pod.Status.ContainerStatuses {
-				if w := cs.State.Waiting; w != nil {
-					summary += fmt.Sprintf(" container[%s]=waiting(%s: %s)", cs.Name, w.Reason, w.Message)
-				}
-				if t := cs.State.Terminated; t != nil {
-					summary += fmt.Sprintf(" container[%s]=terminated(%s, code %d)", cs.Name, t.Reason, t.ExitCode)
-				}
-			}
+	select {
+	case <-waitCtx.Done():
+		diag := b.kube.diagnosePod(name)
+		return "", &routeError{http.StatusGatewayTimeout,
+			fmt.Sprintf("504 - Pod [%s] not ready after %s: %s", name, readyTimeout, diag)}
+	case ev := <-ch:
+		if ev.Err != nil {
+			return "", &routeError{http.StatusBadGateway,
+				fmt.Sprintf("502 - Pod [%s] failed to start: %v", name, ev.Err)}
 		}
-	} else {
-		summary = fmt.Sprintf("could not fetch pod: %v", err)
+		return ev.IP, nil
 	}
-
-	eventsURL := fmt.Sprintf("%s/api/v1/namespaces/%s/events?fieldSelector=%s",
-		baseURL, namespace, url.QueryEscape("involvedObject.name="+podName))
-	if body, err := doRequest(ctx, client, eventsURL, ""); err == nil {
-		var events struct {
-			Items []struct {
-				Type    string `json:"type"`
-				Reason  string `json:"reason"`
-				Message string `json:"message"`
-			} `json:"items"`
-		}
-		if json.Unmarshal(body, &events) == nil {
-			for i := len(events.Items) - 1; i >= 0; i-- {
-				if e := events.Items[i]; e.Type == "Warning" {
-					summary += fmt.Sprintf(" | last warning: %s: %s", e.Reason, e.Message)
-					break
-				}
-			}
-		}
-	}
-	return summary
 }
 
+// pickWarm round-robins over routable pods of a runtime.
+func (b *SmartBroker) pickWarm(runtime string) (ActivePod, bool) {
+	pods := b.cache.Get().WarmPods[runtime]
+	if len(pods) == 0 {
+		return ActivePod{}, false
+	}
+	i := b.rr.Add(1)
+	return pods[i%uint64(len(pods))], true
+}
+
+// coldStartTransport retries dial errors: a runc pod is Ready as soon as its container
+// starts, which can be slightly before the app binds its port.
 type coldStartTransport struct {
 	transport http.RoundTripper
 }
 
 func (t *coldStartTransport) RoundTrip(req *http.Request) (*http.Response, error) {
-	maxRetries := 10
-	var resp *http.Response
-	var err error
+	const maxRetries = 10
+	var (
+		resp *http.Response
+		err  error
+	)
 
 	for i := range maxRetries {
 		resp, err = t.transport.RoundTrip(req)
@@ -326,18 +281,14 @@ func (t *coldStartTransport) RoundTrip(req *http.Request) (*http.Response, error
 			return resp, nil
 		}
 
-		if netErr, ok := errors.AsType[*net.OpError](err); ok {
-			var scErr *net.AddrError
-			if errors.As(netErr.Err, &scErr) || netErr.Op == "dial" {
-				log.Printf("Pod is booting up, connection refused. Retrying in 100ms... (Attempt %d/%d)", i+1, maxRetries)
-				time.Sleep(100 * time.Millisecond)
-				continue
-			}
+		var netErr *net.OpError
+		if errors.As(err, &netErr) && netErr.Op == "dial" {
+			log.Printf("Pod is booting up, connection refused. Retrying in 100ms... (Attempt %d/%d)", i+1, maxRetries)
+			time.Sleep(100 * time.Millisecond)
+			continue
 		}
-
 		return nil, err
 	}
-
 	return nil, err
 }
 
@@ -354,4 +305,8 @@ func (b *SmartBroker) recordRequestLog(entry brokerLogEntry) {
 	if b.logWriter != nil {
 		_, _ = fmt.Fprintf(b.logWriter, "%s\n", line)
 	}
+}
+
+func ms(d time.Duration) float64 {
+	return float64(d.Microseconds()) / 1000.0
 }

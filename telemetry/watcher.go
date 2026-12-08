@@ -11,15 +11,12 @@ import (
 	"time"
 )
 
-// Only pods created for the broker are routable. Without this, unrelated pods in the
-// namespace (e.g. the direct baseline's pods) would be treated as warm targets.
-const brokerPodLabelSelector = "app=benchmark-app"
-
-// startPodWatcher is the single source of truth for warm pods. Every (re)connect without
+// startPodWatcher is the single source of truth for routable pods. Every (re)connect without
 // a resourceVersion replays the current state as ADDED events, so we reset and rebuild.
-func startPodWatcher(ctx context.Context, client *http.Client, baseURL string, cache *CacheStore, notifier *PodNotifier) {
-	watchURL := fmt.Sprintf("%s/api/v1/namespaces/default/pods?watch=true&labelSelector=%s",
-		baseURL, url.QueryEscape(brokerPodLabelSelector))
+// Only pods labelled app=benchmark-app are watched, so unrelated pods are never routed to.
+func startPodWatcher(ctx context.Context, kube *KubeClient, cache *CacheStore, notifier *PodNotifier, hosts *SpinHostManager) {
+	watchURL := fmt.Sprintf("%s/api/v1/namespaces/%s/pods?watch=true&labelSelector=%s",
+		kube.baseURL, kube.namespace, url.QueryEscape("app="+appLabelValue))
 
 	for {
 		select {
@@ -34,7 +31,7 @@ func startPodWatcher(ctx context.Context, client *http.Client, baseURL string, c
 			continue
 		}
 
-		resp, err := client.Do(req)
+		resp, err := kube.http.Do(req)
 		if err != nil {
 			log.Printf("Watch connection failed, reconnecting in 2s: %v", err)
 			time.Sleep(2 * time.Second)
@@ -48,7 +45,7 @@ func startPodWatcher(ctx context.Context, client *http.Client, baseURL string, c
 		}
 
 		cache.ResetWarmPods()
-		log.Printf("Pod watch connected (%s)", brokerPodLabelSelector)
+		log.Printf("Pod watch connected (app=%s)", appLabelValue)
 
 		// json.Decoder instead of bufio.Scanner: pod objects with managedFields can exceed
 		// Scanner's 64KB token limit, which would silently kill the stream.
@@ -73,7 +70,12 @@ func startPodWatcher(ctx context.Context, client *http.Client, baseURL string, c
 			pod := event.Object
 			active, routable := toActivePod(pod)
 			if event.Type == "DELETED" || !routable {
-				cache.RemoveWarmPod(pod.Metadata.Name)
+				if cache.RemoveWarmPod(pod.Metadata.Name) {
+					log.Printf("Pod no longer routable: [%s]", pod.Metadata.Name)
+				}
+				if pod.Metadata.Labels[roleLabel] == roleSpinHost {
+					hosts.Kick()
+				}
 				if event.Type != "DELETED" {
 					if reason := startupFailure(pod); reason != "" {
 						notifier.Publish(pod.Metadata.Name, PodEvent{Err: errors.New(reason)})
@@ -82,7 +84,10 @@ func startPodWatcher(ctx context.Context, client *http.Client, baseURL string, c
 				continue
 			}
 
-			cache.UpsertWarmPod(active)
+			if cache.UpsertWarmPod(active) {
+				log.Printf("Pod routable: [%s] runtime=%s role=%s node=%s ip=%s",
+					active.Name, active.Runtime, active.Role, active.NodeName, active.IP)
+			}
 			notifier.Publish(active.Name, PodEvent{IP: active.IP})
 		}
 		resp.Body.Close()
@@ -90,7 +95,7 @@ func startPodWatcher(ctx context.Context, client *http.Client, baseURL string, c
 	}
 }
 
-// Waiting reasons that will not resolve on their own within a cold-start window.
+// Waiting reasons that will not resolve on their own within a startup window.
 var fatalWaitingReasons = map[string]bool{
 	"ErrImagePull":               true,
 	"ImagePullBackOff":           true,
@@ -145,8 +150,10 @@ func toActivePod(item PodItems) (ActivePod, bool) {
 	}
 
 	return ActivePod{
-		Name:    item.Metadata.Name,
-		IP:      item.Status.PodIP,
-		Runtime: runtime,
+		Name:     item.Metadata.Name,
+		IP:       item.Status.PodIP,
+		Runtime:  runtime,
+		NodeName: item.Spec.NodeName,
+		Role:     item.Metadata.Labels[roleLabel],
 	}, true
 }

@@ -6,6 +6,7 @@ import (
 	"errors"
 	"flag"
 	"fmt"
+	"io"
 	"net/http"
 	"os"
 	"path/filepath"
@@ -32,15 +33,17 @@ type BenchRecord struct {
 	NodeName      string  `json:"node_name"`
 	Scheduled     bool    `json:"scheduled"`
 	Status        int     `json:"status"`
-	PodIPMs       float64 `json:"pod_ip_ms"`
-	ReadyMs       float64 `json:"ready_ms"`
-	RuntimeInitMs float64 `json:"runtime_init_ms"`
+	PodIPMs       float64 `json:"pod_ip_ms,omitempty"`
+	ReadyMs       float64 `json:"ready_ms,omitempty"`
+	RuntimeInitMs float64 `json:"runtime_init_ms,omitempty"`
 	DurationMs    float64 `json:"duration_ms"`
 }
 
 func main() {
 	namespace := flag.String("namespace", "default", "Kubernetes namespace")
-	runs := flag.Int("runs", 100, "Number of interleaved spin/runc runs")
+	mode := flag.String("mode", "cold", "cold: one new pod per run (pod-level cold start). warm: one long-lived pod per runtime, -requests direct requests against it")
+	runs := flag.Int("runs", 100, "cold mode: number of interleaved spin/runc runs")
+	requests := flag.Int("requests", 1000, "warm mode: requests per runtime")
 	outPath := flag.String("out", "k3s_direct_timings.jsonl", "Output JSONL file")
 	spinImage := flag.String("spin-image", "ttl.sh/hello-spin:24h", "Spin container image")
 	runcImage := flag.String("runc-image", "docker.io/library/rust-native:latest", "Runc container image")
@@ -85,6 +88,20 @@ func main() {
 	}
 	defer f.Close()
 	enc := json.NewEncoder(f)
+
+	switch *mode {
+	case "cold":
+	case "warm":
+		for _, rt := range []string{"spin", "runc"} {
+			if err := runWarm(context.Background(), clientset, *namespace, rt, nodeFor[rt], *spinImage, *runcImage, *requests, enc); err != nil {
+				fmt.Fprintf(os.Stderr, "warm %s error: %v\n", rt, err)
+			}
+		}
+		return
+	default:
+		fmt.Fprintf(os.Stderr, "unknown -mode %q (use cold or warm)\n", *mode)
+		os.Exit(2)
+	}
 
 	for i := 1; i <= *runs; i++ {
 		for _, rt := range []string{"spin", "runc"} {
@@ -145,15 +162,7 @@ func measurePod(
 
 	// Cleanup is outside the measured window, but must fully finish so the next run
 	// does not overlap with sandbox/CNI teardown of this pod on the same kubelet.
-	defer func() {
-		grace := int64(0)
-		_ = cs.CoreV1().Pods(namespace).Delete(context.Background(), podName, metav1.DeleteOptions{
-			GracePeriodSeconds: &grace,
-		})
-		if err := waitForDeletion(context.Background(), cs, namespace, podName, 60*time.Second); err != nil {
-			fmt.Fprintf(os.Stderr, "cleanup %s: %v\n", podName, err)
-		}
-	}()
+	defer deletePod(cs, namespace, podName)
 
 	// Same readiness signal the SmartBroker waits on: Running + podIP + Ready=True.
 	podIP, tPodIP, err := waitForReady(w)
@@ -263,6 +272,111 @@ func buildPodSpec(name, namespace, runtimeName, spinImage, runcImage string) (*c
 			}},
 		},
 	}, 3000
+}
+
+func deletePod(cs *kubernetes.Clientset, namespace, podName string) {
+	grace := int64(0)
+	_ = cs.CoreV1().Pods(namespace).Delete(context.Background(), podName, metav1.DeleteOptions{
+		GracePeriodSeconds: &grace,
+	})
+	if err := waitForDeletion(context.Background(), cs, namespace, podName, 60*time.Second); err != nil {
+		fmt.Fprintf(os.Stderr, "cleanup %s: %v\n", podName, err)
+	}
+}
+
+// runWarm starts one long-lived pod for the runtime and times individual requests sent
+// directly to the pod IP (no proxy). For spin every request is a fresh Wasm instance inside
+// the running host; for runc every request hits the same long-running process.
+func runWarm(
+	ctx context.Context,
+	cs *kubernetes.Clientset,
+	namespace, runtimeName, nodeName, spinImage, runcImage string,
+	requests int,
+	enc *json.Encoder,
+) error {
+	podName := fmt.Sprintf("direct-warm-%s-%d", runtimeName, time.Now().UnixNano())
+	pod, port := buildPodSpec(podName, namespace, runtimeName, spinImage, runcImage)
+	pod.Spec.NodeName = nodeName
+
+	watchCtx, cancel := context.WithTimeout(ctx, 60*time.Second)
+	defer cancel()
+	w, err := cs.CoreV1().Pods(namespace).Watch(watchCtx, metav1.ListOptions{
+		FieldSelector: fields.OneTermEqualSelector("metadata.name", podName).String(),
+	})
+	if err != nil {
+		return err
+	}
+	defer w.Stop()
+
+	if _, err := cs.CoreV1().Pods(namespace).Create(ctx, pod, metav1.CreateOptions{}); err != nil {
+		return err
+	}
+	defer deletePod(cs, namespace, podName)
+
+	podIP, _, err := waitForReady(w)
+	if err != nil {
+		return err
+	}
+
+	// Keep-alive client, so we time the request itself rather than TCP setup
+	// (the proxy also reuses connections to warm pods).
+	client := &http.Client{Timeout: 2 * time.Second}
+	targetURL := fmt.Sprintf("http://%s:%d/hello", podIP, port)
+
+	deadline := time.Now().Add(30 * time.Second)
+	for {
+		status, err := getAndDrain(client, targetURL)
+		if err == nil && status == http.StatusOK {
+			break
+		}
+		if time.Now().After(deadline) {
+			return fmt.Errorf("pod %s never answered on %s: status=%d err=%v", podName, targetURL, status, err)
+		}
+		time.Sleep(5 * time.Millisecond)
+	}
+	for range 20 {
+		_, _ = getAndDrain(client, targetURL)
+	}
+
+	var total time.Duration
+	ok := 0
+	for i := 1; i <= requests; i++ {
+		t := time.Now()
+		status, err := getAndDrain(client, targetURL)
+		d := time.Since(t)
+		if err != nil {
+			fmt.Fprintf(os.Stderr, "warm %s request %d: %v\n", runtimeName, i, err)
+			continue
+		}
+		total += d
+		ok++
+		_ = enc.Encode(BenchRecord{
+			Timestamp:  time.Now().UTC().Format(time.RFC3339Nano),
+			Method:     "GET",
+			Path:       "/hello",
+			Runtime:    runtimeName,
+			StartMode:  "warm",
+			PodName:    podName,
+			NodeName:   nodeName,
+			Scheduled:  nodeName == "",
+			Status:     status,
+			DurationMs: ms(d),
+		})
+	}
+	if ok > 0 {
+		fmt.Printf("warm runtime=%s requests=%d mean_ms=%.3f\n", runtimeName, ok, ms(total/time.Duration(ok)))
+	}
+	return nil
+}
+
+func getAndDrain(c *http.Client, u string) (int, error) {
+	resp, err := c.Get(u)
+	if err != nil {
+		return 0, err
+	}
+	_, _ = io.Copy(io.Discard, resp.Body)
+	_ = resp.Body.Close()
+	return resp.StatusCode, nil
 }
 
 func waitForDeletion(ctx context.Context, cs *kubernetes.Clientset, namespace, podName string, timeout time.Duration) error {
