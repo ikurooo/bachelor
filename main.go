@@ -1,6 +1,7 @@
 package main
 
 import (
+	"bytes"
 	"context"
 	"encoding/json"
 	"errors"
@@ -39,6 +40,9 @@ type BenchRecord struct {
 	DurationMs    float64 `json:"duration_ms"`
 }
 
+// message is the request body sent to the app (set from -payload).
+var message []byte
+
 func main() {
 	namespace := flag.String("namespace", "default", "Kubernetes namespace")
 	mode := flag.String("mode", "cold", "cold: one new pod per run (pod-level cold start). warm: one long-lived pod per runtime, -requests direct requests against it")
@@ -48,7 +52,10 @@ func main() {
 	spinImage := flag.String("spin-image", "ttl.sh/hello-spin:24h", "Spin container image")
 	runcImage := flag.String("runc-image", "docker.io/library/rust-native:latest", "Runc container image")
 	useScheduler := flag.Bool("use-scheduler", false, "Let kube-scheduler place pods. Default pins pods via spec.nodeName exactly like the SmartBroker does")
+	payloadSize := flag.Int("payload", 0, "Size in bytes of the message sent in every request body (encrypted by the app)")
 	flag.Parse()
+
+	message = bytes.Repeat([]byte("a"), *payloadSize)
 
 	kubeconfig := os.Getenv("KUBECONFIG")
 	if kubeconfig == "" {
@@ -80,7 +87,7 @@ func main() {
 		}
 	}
 
-	httpClient := &http.Client{Timeout: 500 * time.Millisecond}
+	httpClient := &http.Client{Timeout: 30 * time.Second}
 
 	f, err := os.OpenFile(*outPath, os.O_CREATE|os.O_WRONLY|os.O_APPEND, 0o644)
 	if err != nil {
@@ -174,13 +181,9 @@ func measurePod(
 	targetURL := fmt.Sprintf("http://%s:%d/hello", podIP, port)
 	status := 0
 	for {
-		resp, err := httpClient.Get(targetURL)
-		if err == nil {
-			status = resp.StatusCode
-			_ = resp.Body.Close()
-			if status == http.StatusOK {
-				break
-			}
+		status, err = postAndDrain(httpClient, targetURL)
+		if err == nil && status == http.StatusOK {
+			break
 		}
 		if time.Since(tStart) > 30*time.Second {
 			return BenchRecord{}, fmt.Errorf("timeout waiting for %s", targetURL)
@@ -191,9 +194,9 @@ func measurePod(
 
 	return BenchRecord{
 		Timestamp:     time.Now().UTC().Format(time.RFC3339Nano),
-		Method:        "GET",
+		Method:        "POST",
 		Path:          "/hello",
-		BytesIn:       0,
+		BytesIn:       len(message),
 		Runtime:       runtimeName,
 		StartMode:     "cold",
 		PodName:       podName,
@@ -320,12 +323,12 @@ func runWarm(
 
 	// Keep-alive client, so we time the request itself rather than TCP setup
 	// (the proxy also reuses connections to warm pods).
-	client := &http.Client{Timeout: 2 * time.Second}
+	client := &http.Client{Timeout: 30 * time.Second}
 	targetURL := fmt.Sprintf("http://%s:%d/hello", podIP, port)
 
 	deadline := time.Now().Add(30 * time.Second)
 	for {
-		status, err := getAndDrain(client, targetURL)
+		status, err := postAndDrain(client, targetURL)
 		if err == nil && status == http.StatusOK {
 			break
 		}
@@ -335,14 +338,14 @@ func runWarm(
 		time.Sleep(5 * time.Millisecond)
 	}
 	for range 20 {
-		_, _ = getAndDrain(client, targetURL)
+		_, _ = postAndDrain(client, targetURL)
 	}
 
 	var total time.Duration
 	ok := 0
 	for i := 1; i <= requests; i++ {
 		t := time.Now()
-		status, err := getAndDrain(client, targetURL)
+		status, err := postAndDrain(client, targetURL)
 		d := time.Since(t)
 		if err != nil {
 			fmt.Fprintf(os.Stderr, "warm %s request %d: %v\n", runtimeName, i, err)
@@ -352,8 +355,9 @@ func runWarm(
 		ok++
 		_ = enc.Encode(BenchRecord{
 			Timestamp:  time.Now().UTC().Format(time.RFC3339Nano),
-			Method:     "GET",
+			Method:     "POST",
 			Path:       "/hello",
+			BytesIn:    len(message),
 			Runtime:    runtimeName,
 			StartMode:  "warm",
 			PodName:    podName,
@@ -369,8 +373,8 @@ func runWarm(
 	return nil
 }
 
-func getAndDrain(c *http.Client, u string) (int, error) {
-	resp, err := c.Get(u)
+func postAndDrain(c *http.Client, u string) (int, error) {
+	resp, err := c.Post(u, "text/plain", bytes.NewReader(message))
 	if err != nil {
 		return 0, err
 	}

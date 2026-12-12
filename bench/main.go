@@ -12,6 +12,7 @@
 package main
 
 import (
+	"bytes"
 	"context"
 	"encoding/json"
 	"flag"
@@ -53,6 +54,7 @@ type bench struct {
 	broker    string
 	namespace string
 	runcMode  string
+	message   []byte
 	enc       *json.Encoder
 }
 
@@ -63,6 +65,7 @@ func main() {
 	outPath := flag.String("out", "client_timings.jsonl", "Output JSONL file (appended)")
 	runcMode := flag.String("runc-mode", "cold", "cold: delete runc pods after every iteration. warm: keep one runc pod alive")
 	timeout := flag.Duration("timeout", 30*time.Second, "Per-request timeout")
+	payloadSize := flag.Int("payload", 0, "Size in bytes of the message sent in every measured request body (encrypted by the app)")
 	flag.Parse()
 
 	if *runcMode != "cold" && *runcMode != "warm" {
@@ -100,6 +103,7 @@ func main() {
 		broker:    *broker,
 		namespace: *namespace,
 		runcMode:  *runcMode,
+		message:   bytes.Repeat([]byte("a"), *payloadSize),
 		enc:       json.NewEncoder(f),
 	}
 	ctx := context.Background()
@@ -142,8 +146,9 @@ func main() {
 
 func (b *bench) runOne(kind, path string, run int) {
 	rec := record{
-		Method:    http.MethodGet,
+		Method:    http.MethodPost,
 		Path:      path,
+		BytesIn:   len(b.message),
 		Request:   kind,
 		Runtime:   "unknown",
 		StartMode: "unknown",
@@ -152,7 +157,7 @@ func (b *bench) runOne(kind, path string, run int) {
 	}
 
 	t0 := time.Now()
-	resp, err := b.client.Get(b.broker + path)
+	resp, err := b.client.Post(b.broker+path, "text/plain", bytes.NewReader(b.message))
 	if err == nil {
 		// Include the body transfer, like curl's time_total.
 		_, err = io.Copy(io.Discard, resp.Body)

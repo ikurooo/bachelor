@@ -1,6 +1,7 @@
 package main
 
 import (
+	"bytes"
 	"context"
 	"encoding/json"
 	"errors"
@@ -30,11 +31,11 @@ type routeError struct {
 func (e *routeError) Error() string { return e.msg }
 
 type SmartBroker struct {
-	kube      *KubeClient
-	cache     *CacheStore
-	notifier  *PodNotifier
-	hosts     *SpinHostManager
-	runcImage string
+	kube           *KubeClient
+	cache          *CacheStore
+	notifier       *PodNotifier
+	hosts          *SpinHostManager
+	runcImage      string
 	preferWarmRunc bool
 	transport      http.RoundTripper
 	rr             atomic.Uint64
@@ -263,7 +264,8 @@ func (b *SmartBroker) pickWarm(runtime string) (ActivePod, bool) {
 }
 
 // coldStartTransport retries dial errors: a runc pod is Ready as soon as its container
-// starts, which can be slightly before the app binds its port.
+// starts, which can be slightly before the app binds its port. The body is buffered because
+// a failed attempt closes it, so a retry would otherwise send an empty message.
 type coldStartTransport struct {
 	transport http.RoundTripper
 }
@@ -275,7 +277,18 @@ func (t *coldStartTransport) RoundTrip(req *http.Request) (*http.Response, error
 		err  error
 	)
 
+	var body []byte
+	if req.Body != nil {
+		if body, err = io.ReadAll(req.Body); err != nil {
+			return nil, err
+		}
+		_ = req.Body.Close()
+	}
+
 	for i := range maxRetries {
+		if req.Body != nil {
+			req.Body = io.NopCloser(bytes.NewReader(body))
+		}
 		resp, err = t.transport.RoundTrip(req)
 		if err == nil {
 			return resp, nil
