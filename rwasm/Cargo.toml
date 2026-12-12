@@ -12,5 +12,7 @@ crate-type = ["cdylib"]
 [dependencies]
 anyhow = "1"
 spin-sdk = "8.0.0"
+http-body-util = "0.1"
+aes-gcm = { version = "0.10", default-features = false, features = ["aes", "alloc"] }
 
 [workspace]
