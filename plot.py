@@ -1,3 +1,4 @@
+import argparse
 import json
 import matplotlib.pyplot as plt
 import numpy as np
@@ -14,6 +15,8 @@ def load_durations(log_path: str, runtime: str, start_mode: str | None = None) -
             if row.get("runtime") != runtime:
                 continue
             if start_mode is not None and row.get("start_mode") != start_mode:
+                continue
+            if row.get("status", 200) != 200:
                 continue
             if "duration_ms" in row:
                 values.append(float(row["duration_ms"]))
@@ -33,8 +36,14 @@ def summarize(arr: np.ndarray) -> dict[str, float]:
 
 
 def main() -> None:
-    log_path = "/home/ivan/bachelor/k3s_direct_timings_2.jsonl"
-    mode_filter: str | None = "cold"  # Set to None to include all modes, or "warm"
+    parser = argparse.ArgumentParser(description="Compare spin vs runc durations from a JSONL log")
+    parser.add_argument("log_path")
+    parser.add_argument("--mode", choices=["cold", "warm"], default=None,
+                        help="Only rows with this start_mode (default: all). Proxy logs: spin is always warm, runc cold")
+    parser.add_argument("--out", default="timing_comparison.png")
+    args = parser.parse_args()
+    log_path = args.log_path
+    mode_filter: str | None = args.mode
 
     spin = load_durations(log_path, "spin", start_mode=mode_filter)
     runc = load_durations(log_path, "runc", start_mode=mode_filter)
@@ -76,7 +85,7 @@ def main() -> None:
     ax2.grid(True, alpha=0.3)
 
     plt.tight_layout()
-    plt.savefig("timing_comparison_baseline.png", dpi=150)
+    plt.savefig(args.out, dpi=150)
     plt.show()
 
 
