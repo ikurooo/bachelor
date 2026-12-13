@@ -113,23 +113,23 @@ func main() {
 	}
 
 	log.Printf("Waiting for the warm Spin host to serve traffic...")
-	if !b.waitForOK("/hello", 60*time.Second) {
-		log.Fatalf("Spin host did not answer 200 on /hello within 60s")
+	if !b.waitForOK("/", 60*time.Second) {
+		log.Fatalf("Spin host did not answer 200 on / within 60s")
 	}
-	b.warmup("/hello", 10)
+	b.warmup("/", 10)
 
 	if b.runcMode == "warm" {
 		log.Printf("Starting a runc pod for warm measurements...")
-		if !b.waitForOK("/hello?heavy=true", 60*time.Second) {
+		if !b.waitForOK("/?heavy=true", 60*time.Second) {
 			log.Fatalf("runc pod did not answer 200 within 60s")
 		}
-		b.warmup("/hello?heavy=true", 10)
+		b.warmup("/?heavy=true", 10)
 	}
 
 	start := time.Now()
 	for i := 1; i <= *runs; i++ {
-		b.runOne("light", "/hello", i)
-		b.runOne("heavy", "/hello?heavy=true", i)
+		b.runOne("light", "/", i)
+		b.runOne("heavy", "/?heavy=true", i)
 
 		// Remove the runc pod so the next light request is not redirected to it.
 		if b.runcMode == "cold" {

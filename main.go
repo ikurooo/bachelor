@@ -178,7 +178,7 @@ func measurePod(
 	}
 	tReady := time.Now()
 
-	targetURL := fmt.Sprintf("http://%s:%d/hello", podIP, port)
+	targetURL := fmt.Sprintf("http://%s:%d/", podIP, port)
 	status := 0
 	for {
 		status, err = postAndDrain(httpClient, targetURL)
@@ -195,7 +195,7 @@ func measurePod(
 	return BenchRecord{
 		Timestamp:     time.Now().UTC().Format(time.RFC3339Nano),
 		Method:        "POST",
-		Path:          "/hello",
+		Path:          "/",
 		BytesIn:       len(message),
 		Runtime:       runtimeName,
 		StartMode:     "cold",
@@ -324,7 +324,7 @@ func runWarm(
 	// Keep-alive client, so we time the request itself rather than TCP setup
 	// (the proxy also reuses connections to warm pods).
 	client := &http.Client{Timeout: 30 * time.Second}
-	targetURL := fmt.Sprintf("http://%s:%d/hello", podIP, port)
+	targetURL := fmt.Sprintf("http://%s:%d/", podIP, port)
 
 	deadline := time.Now().Add(30 * time.Second)
 	for {
@@ -356,7 +356,7 @@ func runWarm(
 		_ = enc.Encode(BenchRecord{
 			Timestamp:  time.Now().UTC().Format(time.RFC3339Nano),
 			Method:     "POST",
-			Path:       "/hello",
+			Path:       "/",
 			BytesIn:    len(message),
 			Runtime:    runtimeName,
 			StartMode:  "warm",
