@@ -19,7 +19,7 @@ import (
 )
 
 const (
-	payloadThreshold = 500 * 1024
+	payloadThreshold = 2 * 1024 * 1024
 	readyTimeout     = 15 * time.Second
 )
 
