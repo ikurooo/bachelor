@@ -1,7 +1,7 @@
-import argparse
 import json
 import matplotlib.pyplot as plt
 import numpy as np
+import argparse
 
 
 def load_durations(log_path: str, runtime: str, start_mode: str | None = None) -> np.ndarray:
