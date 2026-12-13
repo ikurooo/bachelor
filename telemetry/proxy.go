@@ -18,10 +18,7 @@ import (
 	"time"
 )
 
-const (
-	payloadThreshold = 2 * 1024 * 1024
-	readyTimeout     = 15 * time.Second
-)
+const readyTimeout = 15 * time.Second
 
 type routeError struct {
 	status int
@@ -90,8 +87,11 @@ type routeDecision struct {
 //  1. A ready runc pod exists -> runc (native is faster per request, and the pod costs nothing extra).
 //  2. Heavy request           -> runc, cold-starting a pod (needs a native container).
 //  3. Otherwise               -> spin: a fresh Wasm instance in the warm Spin host.
+//
+// Payload size is ignored for now: "heavy" is only set explicitly via ?heavy=true, so the
+// benchmark can measure both runtimes at every size and find the crossover point first.
 func (b *SmartBroker) selectRuntime(r *http.Request) routeDecision {
-	heavy := r.ContentLength > payloadThreshold || r.URL.Query().Get("heavy") == "true"
+	heavy := r.URL.Query().Get("heavy") == "true"
 
 	if b.preferWarmRunc {
 		if pod, ok := b.pickWarm("runc"); ok {
