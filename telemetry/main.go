@@ -2,185 +2,60 @@ package main
 
 import (
 	"context"
-	"crypto/tls"
-	"encoding/json"
 	"flag"
-	"fmt"
-	"io"
 	"log"
 	"net/http"
 	"time"
 )
 
 func main() {
-	k8sURL := flag.String("k8s", "http://localhost:8001", "Kubernetes API endpoint")
-	client := &http.Client{Timeout: 0}
+	k8sURL := flag.String("k8s", "http://localhost:8001", "Kubernetes API endpoint (kubectl proxy)")
+	namespace := flag.String("namespace", "default", "Namespace for Spin hosts and runc pods")
+	listen := flag.String("listen", ":8081", "Proxy listen address")
+	logPath := flag.String("log", "logs.log", "Per-request timing log (JSONL)")
+	spinImage := flag.String("spin-image", "ttl.sh/hello-spin:24h", "Image for the warm Spin hosts")
+	runcImage := flag.String("runc-image", "docker.io/library/rust-native:latest", "Image for runc cold starts")
+	preferWarmRunc := flag.Bool("prefer-warm-runc", true, "Route all requests to a ready runc pod when one exists. Disable to benchmark the Spin path in isolation")
+	flag.Parse()
+
+	ctx := context.Background()
+	kube := &KubeClient{http: &http.Client{}, baseURL: *k8sURL, namespace: *namespace}
 	cache := NewCacheStore()
 	notifier := NewPodNotifier()
-	baseURL := "http://localhost:8001"
+	hosts := NewSpinHostManager(kube, cache, *spinImage)
 
+	syncNodes(ctx, kube, cache)
 	go func() {
 		ticker := time.NewTicker(5 * time.Second)
 		defer ticker.Stop()
-
-		initialCtx, cancelInitial := context.WithTimeout(context.Background(), 4*time.Second)
-		if err := syncClusterTopology(initialCtx, client, *k8sURL, cache); err != nil {
-			log.Printf("Initial sync failed: %v", err)
-		}
-		cancelInitial()
-
 		for range ticker.C {
-			syncCtx, cancelSync := context.WithTimeout(context.Background(), 4*time.Second)
-
-			err := syncClusterTopology(syncCtx, client, *k8sURL, cache)
-			if err != nil {
-				log.Printf("Cluster sync error: %v", err)
-			} else {
-				log.Printf("Cluster topology synced successfully. Cache state: %v", cache.Get())
-			}
-
-			cancelSync()
+			syncNodes(ctx, kube, cache)
 		}
 	}()
 
-	go startPodWatcher(context.Background(), client, baseURL, notifier)
+	go startPodWatcher(ctx, kube, cache, notifier, hosts)
+	go hosts.Run(ctx)
 
-	broker := &SmartBroker{
-		cache:    cache,
-		notifier: notifier,
-		client:   client,
-		baseURL:  baseURL,
+	broker, err := NewSmartBroker(kube, cache, notifier, hosts, *runcImage, *logPath, *preferWarmRunc)
+	if err != nil {
+		log.Fatalf("Failed to create broker: %v", err)
 	}
+	defer broker.Close()
 
-	log.Printf("Smart Broker proxy listening on http://localhost:8081")
-	if err := http.ListenAndServe(":8081", broker); err != nil {
+	log.Printf("Smart Broker proxy listening on %s (spin image %s, runc image %s)", *listen, *spinImage, *runcImage)
+	if err := http.ListenAndServe(*listen, broker); err != nil {
 		log.Fatalf("Proxy failed: %v", err)
 	}
 }
 
-// -- maybe a better idea would be to separate the node from the machine itself so we can look up active nodes based on
-// -- runtimes and machines based on runtimes for better performance, then the question becomes, how can I tell a certain
-// -- node to boot up a new instance with a specific runtime and then also return the IP of the given pod that was created
-func syncClusterTopology(ctx context.Context, client *http.Client, baseURL string, cache *CacheStore) error {
-	nodeURL := fmt.Sprintf("%s/api/v1/nodes", baseURL)
-	nodeBody, err := doRequest(ctx, client, nodeURL, "")
+func syncNodes(ctx context.Context, kube *KubeClient, cache *CacheStore) {
+	syncCtx, cancel := context.WithTimeout(ctx, 4*time.Second)
+	defer cancel()
+
+	compatible, err := kube.compatibleNodes(syncCtx)
 	if err != nil {
-		return err
+		log.Printf("Node sync failed: %v", err)
+		return
 	}
-
-	var res NodeInfo
-	if err := json.Unmarshal(nodeBody, &res); err != nil {
-		return err
-	}
-
-	podURL := fmt.Sprintf("%s/api/v1/namespaces/default/pods", baseURL)
-	podBody, err := doRequest(ctx, client, podURL, "")
-	if err != nil {
-		return err
-	}
-
-	var podInfo PodInfo
-	if err := json.Unmarshal(podBody, &podInfo); err != nil {
-		return err
-	}
-
-	newTopology := buildTopology(res, podInfo)
-
-	cache.Update(newTopology)
-
-	return nil
-}
-
-func buildTopology(rawNodes NodeInfo, rawPods PodInfo) Topology {
-	nodesMap := make(map[string]Node)
-	warmPodsMap := make(map[string][]ActivePod)
-	compatibleNodesMap := make(map[string][]string)
-
-	for _, item := range rawNodes.Items {
-		nodeName := item.Metadata.Name
-		var runtimes []string
-
-		for _, runtime := range item.NodeStatus.NodeRuntimeHandlers {
-			runtimes = append(runtimes, runtime.Name)
-			compatibleNodesMap[runtime.Name] = append(compatibleNodesMap[runtime.Name], nodeName)
-		}
-
-		nodesMap[nodeName] = Node{
-			Name:     nodeName,
-			Runtimes: runtimes,
-			Pods:     []ActivePod{},
-		}
-	}
-
-	for _, item := range rawPods.Items {
-		// Filter: Must be Running and have an assigned IP
-		if item.Status.Phase != "Running" || item.Status.PodIP == "" {
-			continue
-		}
-
-		// Filter: Must be fully Ready
-		isReady := false
-		for _, cond := range item.Status.Conditions {
-			if cond.Type == "Ready" && cond.Status == "True" {
-				isReady = true
-				break
-			}
-		}
-		if !isReady {
-			continue
-		}
-
-		runtime := item.Spec.Runtime
-		if runtime == "" {
-			runtime = "runc"
-		}
-
-		activePod := ActivePod{
-			Name:    item.Metadata.Name,
-			IP:      item.Status.PodIP,
-			Runtime: runtime,
-		}
-
-		nodeName := item.Spec.NodeName
-		if node, exists := nodesMap[nodeName]; exists {
-			node.Pods = append(node.Pods, activePod)
-			nodesMap[nodeName] = node
-			warmPodsMap[runtime] = append(warmPodsMap[runtime], activePod)
-		}
-	}
-
-	return Topology{
-		Nodes:           nodesMap,
-		WarmPods:        warmPodsMap,
-		CompatibleNodes: compatibleNodesMap,
-	}
-}
-
-func createHTTPClient() *http.Client {
-	tr := &http.Transport{
-		TLSClientConfig: &tls.Config{InsecureSkipVerify: true},
-	}
-	return &http.Client{Timeout: 3 * time.Second, Transport: tr}
-}
-
-func doRequest(ctx context.Context, client *http.Client, reqURL, token string) ([]byte, error) {
-	req, err := http.NewRequestWithContext(ctx, http.MethodGet, reqURL, nil)
-	if err != nil {
-		return nil, err
-	}
-	if token != "" {
-		req.Header.Set("Authorization", "Bearer "+token)
-	}
-
-	resp, err := client.Do(req)
-	if err != nil {
-		return nil, err
-	}
-	defer resp.Body.Close()
-
-	if resp.StatusCode != http.StatusOK {
-		return nil, fmt.Errorf("status %d", resp.StatusCode)
-	}
-
-	return io.ReadAll(resp.Body)
+	cache.UpdateNodes(compatible)
 }

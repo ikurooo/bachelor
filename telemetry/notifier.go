@@ -7,25 +7,25 @@ import (
 // PodNotifier Go channels are like pipes in C/UNIX
 type PodNotifier struct {
 	mu          sync.Mutex
-	subscribers map[string][]chan string
+	subscribers map[string][]chan PodEvent
 }
 
 func NewPodNotifier() *PodNotifier {
 	return &PodNotifier{
-		subscribers: make(map[string][]chan string),
+		subscribers: make(map[string][]chan PodEvent),
 	}
 }
 
-func (pn *PodNotifier) Subscribe(podName string) chan string {
+func (pn *PodNotifier) Subscribe(podName string) chan PodEvent {
 	pn.mu.Lock()
 	defer pn.mu.Unlock()
 
-	ch := make(chan string, 1)
+	ch := make(chan PodEvent, 1)
 	pn.subscribers[podName] = append(pn.subscribers[podName], ch)
 	return ch
 }
 
-func (pn *PodNotifier) Unsubscribe(podName string, ch chan string) {
+func (pn *PodNotifier) Unsubscribe(podName string, ch chan PodEvent) {
 	pn.mu.Lock()
 	defer pn.mu.Unlock()
 
@@ -39,14 +39,14 @@ func (pn *PodNotifier) Unsubscribe(podName string, ch chan string) {
 	}
 }
 
-func (pn *PodNotifier) Publish(podName string, ip string) {
+func (pn *PodNotifier) Publish(podName string, ev PodEvent) {
 	pn.mu.Lock()
 	defer pn.mu.Unlock()
 
 	if subs, exists := pn.subscribers[podName]; exists {
 		for _, ch := range subs {
 			select {
-			case ch <- ip:
+			case ch <- ev:
 			default:
 			}
 		}
