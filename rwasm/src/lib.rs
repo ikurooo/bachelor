@@ -1,13 +1,12 @@
-use aes_gcm::aead::Aead;
-use aes_gcm::{Aes256Gcm, KeyInit, Nonce};
+use std::io::Write;
+
+use flate2::Compression;
+use flate2::write::GzEncoder;
 use http_body_util::BodyExt;
 use spin_sdk::http::{IntoResponse, Request, Response};
 use spin_sdk::http_service;
 
-const KEY: [u8; 32] = [0x42; 32];
-const NONCE: [u8; 12] = [0x24; 12];
-
-/// Encrypts the request body with AES-256-GCM and returns the ciphertext as hex.
+/// Gzip-compresses the request body and returns the compressed bytes as hex.
 #[http_service]
 async fn handle_rwasm(req: Request) -> anyhow::Result<impl IntoResponse> {
     let message = req
@@ -17,11 +16,10 @@ async fn handle_rwasm(req: Request) -> anyhow::Result<impl IntoResponse> {
         .map_err(|_| anyhow::anyhow!("failed to read request body"))?
         .to_bytes();
 
-    let cipher = Aes256Gcm::new_from_slice(&KEY).map_err(|_| anyhow::anyhow!("invalid key"))?;
-    let ciphertext = cipher
-        .encrypt(Nonce::from_slice(&NONCE), message.as_ref())
-        .map_err(|_| anyhow::anyhow!("encryption failed"))?;
-    let hex: String = ciphertext.iter().map(|b| format!("{b:02x}")).collect();
+    let mut encoder = GzEncoder::new(Vec::new(), Compression::default());
+    encoder.write_all(&message)?;
+    let compressed = encoder.finish()?;
+    let hex: String = compressed.iter().map(|b| format!("{b:02x}")).collect();
 
     Ok(Response::builder()
         .status(200)

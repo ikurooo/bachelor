@@ -6,4 +6,4 @@ edition = "2024"
 [dependencies]
 axum = "0.8.9"
 tokio = { version = "1", features = ["full"] }
-aes-gcm = { version = "0.10", default-features = false, features = ["aes", "alloc"] }
+flate2 = "1"
