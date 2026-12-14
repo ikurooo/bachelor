@@ -3,10 +3,17 @@
 // Routing policy (proxy): ready runc pod exists -> runc; heavy request -> runc (cold start);
 // otherwise -> fresh Wasm instance in the warm Spin host.
 //
+// Payload sweep: for every size from -step-mb to -max-mb (in -step-mb increments) it sends
+// -runs light (Spin) and heavy (runc) requests with a random body, to find the size where
+// Spin's per-request overhead outweighs the runc cold start.
+//
 // -runc-mode=cold: runc pods are deleted after every iteration, so light requests hit Spin
-//                  and every heavy request cold-starts a runc pod.
+//
+//	and every heavy request cold-starts a runc pod.
+//
 // -runc-mode=warm: one runc pod is kept alive, so with -prefer-warm-runc (proxy default)
-//                  all requests are served by runc.
+//
+//	all requests are served by runc.
 //
 // The runtime/start mode actually used is taken from the proxy's X-Smart-* response headers.
 package main
@@ -14,6 +21,7 @@ package main
 import (
 	"bytes"
 	"context"
+	"crypto/rand"
 	"encoding/json"
 	"flag"
 	"fmt"
@@ -61,15 +69,24 @@ type bench struct {
 func main() {
 	broker := flag.String("broker", "http://localhost:8081", "SmartBroker base URL")
 	namespace := flag.String("namespace", "default", "Kubernetes namespace")
-	runs := flag.Int("runs", 100, "Iterations (one light + one heavy request each)")
+	runs := flag.Int("runs", 20, "Iterations per payload size (one light + one heavy request each)")
 	outPath := flag.String("out", "client_timings.jsonl", "Output JSONL file (appended)")
 	runcMode := flag.String("runc-mode", "cold", "cold: delete runc pods after every iteration. warm: keep one runc pod alive")
-	timeout := flag.Duration("timeout", 30*time.Second, "Per-request timeout")
-	payloadSize := flag.Int("payload", 0, "Size in bytes of the message sent in every measured request body (encrypted by the app)")
+	timeout := flag.Duration("timeout", 60*time.Second, "Per-request timeout")
+	maxMB := flag.Int("max-mb", 10, "Largest payload size in MiB")
+	stepMB := flag.Int("step-mb", 1, "Payload size increment in MiB (also the smallest size)")
 	flag.Parse()
 
 	if *runcMode != "cold" && *runcMode != "warm" {
 		log.Fatalf("-runc-mode must be cold or warm, got %q", *runcMode)
+	}
+	if *stepMB < 1 || *maxMB < *stepMB {
+		log.Fatalf("need 1 <= -step-mb <= -max-mb, got step=%d max=%d", *stepMB, *maxMB)
+	}
+
+	random := make([]byte, *maxMB<<20)
+	if _, err := rand.Read(random); err != nil {
+		log.Fatalf("generate payload: %v", err)
 	}
 
 	kubeconfig := os.Getenv("KUBECONFIG")
@@ -103,7 +120,6 @@ func main() {
 		broker:    *broker,
 		namespace: *namespace,
 		runcMode:  *runcMode,
-		message:   bytes.Repeat([]byte("a"), *payloadSize),
 		enc:       json.NewEncoder(f),
 	}
 	ctx := context.Background()
@@ -113,35 +129,40 @@ func main() {
 	}
 
 	log.Printf("Waiting for the warm Spin host to serve traffic...")
-	if !b.waitForOK("/hello", 60*time.Second) {
-		log.Fatalf("Spin host did not answer 200 on /hello within 60s")
+	if !b.waitForOK("/", 60*time.Second) {
+		log.Fatalf("Spin host did not answer 200 on / within 60s")
 	}
-	b.warmup("/hello", 10)
+	b.warmup("/", 10)
 
 	if b.runcMode == "warm" {
 		log.Printf("Starting a runc pod for warm measurements...")
-		if !b.waitForOK("/hello?heavy=true", 60*time.Second) {
+		if !b.waitForOK("/?heavy=true", 60*time.Second) {
 			log.Fatalf("runc pod did not answer 200 within 60s")
 		}
-		b.warmup("/hello?heavy=true", 10)
+		b.warmup("/?heavy=true", 10)
 	}
 
 	start := time.Now()
-	for i := 1; i <= *runs; i++ {
-		b.runOne("light", "/hello", i)
-		b.runOne("heavy", "/hello?heavy=true", i)
+	for mb := *stepMB; mb <= *maxMB; mb += *stepMB {
+		b.message = random[:mb<<20]
+		log.Printf("Payload %d MiB: %d runs", mb, *runs)
 
-		// Remove the runc pod so the next light request is not redirected to it.
-		if b.runcMode == "cold" {
-			if err := b.deleteColdPods(ctx); err != nil {
-				log.Printf("cleanup after run %d: %v", i, err)
+		for i := 1; i <= *runs; i++ {
+			b.runOne("light", "/", i)
+			b.runOne("heavy", "/?heavy=true", i)
+
+			// Remove the runc pod so the next light request is not redirected to it.
+			if b.runcMode == "cold" {
+				if err := b.deleteColdPods(ctx); err != nil {
+					log.Printf("cleanup after run %d: %v", i, err)
+				}
 			}
 		}
 	}
 	if err := b.deleteColdPods(ctx); err != nil {
 		log.Printf("final cleanup: %v", err)
 	}
-	log.Printf("Done: %d runs in %s, results appended to %s", *runs, time.Since(start).Round(time.Millisecond), *outPath)
+	log.Printf("Done in %s, results appended to %s", time.Since(start).Round(time.Millisecond), *outPath)
 }
 
 func (b *bench) runOne(kind, path string, run int) {
@@ -182,8 +203,8 @@ func (b *bench) runOne(kind, path string, run int) {
 	if err := b.enc.Encode(rec); err != nil {
 		log.Printf("write record: %v", err)
 	}
-	fmt.Printf("run=%d %-5s status=%d runtime=%s start=%s %.3fms\n",
-		run, kind, rec.Status, rec.Runtime, rec.StartMode, rec.DurationMs)
+	fmt.Printf("size=%dMiB run=%d %-5s status=%d runtime=%s start=%s %.3fms\n",
+		len(b.message)>>20, run, kind, rec.Status, rec.Runtime, rec.StartMode, rec.DurationMs)
 }
 
 func (b *bench) get(path string) int {
