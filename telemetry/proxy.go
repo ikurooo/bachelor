@@ -1,7 +1,6 @@
 package main
 
 import (
-	"bytes"
 	"context"
 	"encoding/json"
 	"errors"
@@ -18,10 +17,7 @@ import (
 	"time"
 )
 
-const (
-	payloadThreshold = 2 * 1024 * 1024
-	readyTimeout     = 15 * time.Second
-)
+const readyTimeout = 15 * time.Second
 
 type routeError struct {
 	status int
@@ -90,8 +86,11 @@ type routeDecision struct {
 //  1. A ready runc pod exists -> runc (native is faster per request, and the pod costs nothing extra).
 //  2. Heavy request           -> runc, cold-starting a pod (needs a native container).
 //  3. Otherwise               -> spin: a fresh Wasm instance in the warm Spin host.
+//
+// Payload size is ignored for now: "heavy" is only set explicitly via ?heavy=true, so the
+// benchmark can measure both runtimes at every size and find the crossover point first.
 func (b *SmartBroker) selectRuntime(r *http.Request) routeDecision {
-	heavy := r.ContentLength > payloadThreshold || r.URL.Query().Get("heavy") == "true"
+	heavy := r.URL.Query().Get("heavy") == "true"
 
 	if b.preferWarmRunc {
 		if pod, ok := b.pickWarm("runc"); ok {
@@ -167,10 +166,13 @@ func (b *SmartBroker) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	}
 
 	targetURL := &url.URL{Scheme: "http", Host: net.JoinHostPort(target.IP, fmt.Sprint(port))}
-	transport := b.transport
 	if startMode == "cold" {
 		log.Printf("Routing %s request to freshly started pod [%s] (%s)", runtime, target.Name, targetURL.Host)
-		transport = &coldStartTransport{transport: b.transport}
+		if err := waitForPort(r.Context(), targetURL.Host); err != nil {
+			log.Printf("Routing %s request failed: %v", runtime, err)
+			http.Error(rec, "502 - "+err.Error(), http.StatusBadGateway)
+			return
+		}
 	}
 
 	proxy := &httputil.ReverseProxy{
@@ -178,7 +180,7 @@ func (b *SmartBroker) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 			preq.SetURL(targetURL)
 			preq.SetXForwarded()
 		},
-		Transport: transport,
+		Transport: b.transport,
 	}
 	proxy.ServeHTTP(rec, r)
 }
@@ -263,46 +265,27 @@ func (b *SmartBroker) pickWarm(runtime string) (ActivePod, bool) {
 	return pods[i%uint64(len(pods))], true
 }
 
-// coldStartTransport retries dial errors: a runc pod is Ready as soon as its container
-// starts, which can be slightly before the app binds its port. The body is buffered because
-// a failed attempt closes it, so a retry would otherwise send an empty message.
-type coldStartTransport struct {
-	transport http.RoundTripper
-}
+// waitForPort blocks until the pod accepts TCP connections. A runc pod is Ready as soon as its
+// container starts, which can be slightly before the app binds its port. Probing the port first
+// (instead of retrying the request) lets the request body stream straight through, without
+// buffering it in the proxy.
+func waitForPort(ctx context.Context, addr string) error {
+	ctx, cancel := context.WithTimeout(ctx, 5*time.Second)
+	defer cancel()
 
-func (t *coldStartTransport) RoundTrip(req *http.Request) (*http.Response, error) {
-	const maxRetries = 10
-	var (
-		resp *http.Response
-		err  error
-	)
-
-	var body []byte
-	if req.Body != nil {
-		if body, err = io.ReadAll(req.Body); err != nil {
-			return nil, err
-		}
-		_ = req.Body.Close()
-	}
-
-	for i := range maxRetries {
-		if req.Body != nil {
-			req.Body = io.NopCloser(bytes.NewReader(body))
-		}
-		resp, err = t.transport.RoundTrip(req)
+	var d net.Dialer
+	for {
+		conn, err := d.DialContext(ctx, "tcp", addr)
 		if err == nil {
-			return resp, nil
+			_ = conn.Close()
+			return nil
 		}
-
-		var netErr *net.OpError
-		if errors.As(err, &netErr) && netErr.Op == "dial" {
-			log.Printf("Pod is booting up, connection refused. Retrying in 100ms... (Attempt %d/%d)", i+1, maxRetries)
-			time.Sleep(100 * time.Millisecond)
-			continue
+		select {
+		case <-ctx.Done():
+			return fmt.Errorf("port %s not reachable: %w", addr, err)
+		case <-time.After(10 * time.Millisecond):
 		}
-		return nil, err
 	}
-	return nil, err
 }
 
 func (b *SmartBroker) recordRequestLog(entry brokerLogEntry) {
