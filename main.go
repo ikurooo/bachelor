@@ -1,8 +1,10 @@
 package main
 
 import (
-	"bytes"
 	"context"
+	"crypto/hmac"
+	"crypto/sha256"
+	"encoding/base64"
 	"encoding/json"
 	"errors"
 	"flag"
@@ -40,8 +42,20 @@ type BenchRecord struct {
 	DurationMs    float64 `json:"duration_ms"`
 }
 
-// message is the request body sent to the app (set from -payload).
-var message []byte
+const jwtSecret = "bachelor-benchmark-secret"
+
+var token strin
+var token string
+
+func makeJWT(secret string, ttl time.Duration) string {
+	enc := base64.RawURLEncoding
+	header := enc.EncodeToString([]byte(`{"alg":"HS256","typ":"JWT"}`))
+	claims := enc.EncodeToString([]byte(fmt.Sprintf(
+		`{"sub":"benchmark","name":"bachelor thesis","role":"user","exp":%d}`, time.Now().Add(ttl).Unix())))
+	mac := hmac.New(sha256.New, []byte(secret))
+	mac.Write([]byte(header + "." + claims))
+	return header + "." + claims + "." + enc.EncodeToString(mac.Sum(nil))
+}
 
 func main() {
 	namespace := flag.String("namespace", "default", "Kubernetes namespace")
@@ -52,10 +66,9 @@ func main() {
 	spinImage := flag.String("spin-image", "ttl.sh/hello-spin:24h", "Spin container image")
 	runcImage := flag.String("runc-image", "docker.io/library/rust-native:latest", "Runc container image")
 	useScheduler := flag.Bool("use-scheduler", false, "Let kube-scheduler place pods. Default pins pods via spec.nodeName exactly like the SmartBroker does")
-	payloadSize := flag.Int("payload", 0, "Size in bytes of the message sent in every request body (encrypted by the app)")
 	flag.Parse()
 
-	message = bytes.Repeat([]byte("a"), *payloadSize)
+	token = makeJWT(jwtSecret, 24*time.Hour)
 
 	kubeconfig := os.Getenv("KUBECONFIG")
 	if kubeconfig == "" {
@@ -373,8 +386,13 @@ func runWarm(
 	return nil
 }
 
-func postAndDrain(c *http.Client, u string) (int, error) {
-	resp, err := c.Post(u, "text/plain", bytes.NewReader(message))
+func getAndDrain(c *http.Client, u string) (int, error) {
+	req, err := http.NewRequest(http.MethodGet, u, nil)
+	if err != nil {
+		return 0, err
+	}
+	req.Header.Set("Authorization", "Bearer "+token)
+	resp, err := c.Do(req)
 	if err != nil {
 		return 0, err
 	}

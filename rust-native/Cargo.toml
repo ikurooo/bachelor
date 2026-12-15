@@ -6,4 +6,7 @@ edition = "2024"
 [dependencies]
 axum = "0.8.9"
 tokio = { version = "1", features = ["full"] }
-aes-gcm = { version = "0.10", default-features = false, features = ["aes", "alloc"] }
+hmac = "0.12"
+sha2 = "0.10"
+base64 = "0.22"
+serde_json = "1"

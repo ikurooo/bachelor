@@ -3,9 +3,9 @@
 // Routing policy (proxy): ready runc pod exists -> runc; heavy request -> runc (cold start);
 // otherwise -> fresh Wasm instance in the warm Spin host.
 //
-// Payload sweep: for every size from -step-mb to -max-mb (in -step-mb increments) it sends
-// -runs light (Spin) and heavy (runc) requests with a random body, to find the size where
-// Spin's per-request overhead outweighs the runc cold start.
+// Payload: every request is a GET carrying a signed HS256 JWT in the Authorization header.
+// Both apps verify the signature and expiry and return the claims, so this measures a small,
+// short-lived workload where the cold-start cost dominates.
 //
 // -runc-mode=cold: runc pods are deleted after every iteration, so light requests hit Spin
 //
@@ -19,9 +19,10 @@
 package main
 
 import (
-	"bytes"
 	"context"
-	"crypto/rand"
+	"crypto/hmac"
+	"crypto/sha256"
+	"encoding/base64"
 	"encoding/json"
 	"flag"
 	"fmt"
@@ -62,31 +63,42 @@ type bench struct {
 	broker    string
 	namespace string
 	runcMode  string
-	message   []byte
+	token     string
 	enc       *json.Encoder
+}
+
+const jwtSecret = "bachelor-benchmark-secret"
+
+func makeJWT(secret string, ttl time.Duration) string {
+	enc := base64.RawURLEncoding
+	header := enc.EncodeToString([]byte(`{"alg":"HS256","typ":"JWT"}`))
+	claims := enc.EncodeToString([]byte(fmt.Sprintf(
+		`{"sub":"benchmark","name":"bachelor thesis","role":"user","exp":%d}`, time.Now().Add(ttl).Unix())))
+	mac := hmac.New(sha256.New, []byte(secret))
+	mac.Write([]byte(header + "." + claims))
+	return header + "." + claims + "." + enc.EncodeToString(mac.Sum(nil))
+}
+
+func (b *bench) do(path string) (*http.Response, error) {
+	req, err := http.NewRequest(http.MethodGet, b.broker+path, nil)
+	if err != nil {
+		return nil, err
+	}
+	req.Header.Set("Authorization", "Bearer "+b.token)
+	return b.client.Do(req)
 }
 
 func main() {
 	broker := flag.String("broker", "http://localhost:8081", "SmartBroker base URL")
 	namespace := flag.String("namespace", "default", "Kubernetes namespace")
-	runs := flag.Int("runs", 20, "Iterations per payload size (one light + one heavy request each)")
+	runs := flag.Int("runs", 100, "Iterations (one light + one heavy request each)")
 	outPath := flag.String("out", "client_timings.jsonl", "Output JSONL file (appended)")
 	runcMode := flag.String("runc-mode", "cold", "cold: delete runc pods after every iteration. warm: keep one runc pod alive")
-	timeout := flag.Duration("timeout", 60*time.Second, "Per-request timeout")
-	maxMB := flag.Int("max-mb", 10, "Largest payload size in MiB")
-	stepMB := flag.Int("step-mb", 1, "Payload size increment in MiB (also the smallest size)")
+	timeout := flag.Duration("timeout", 30*time.Second, "Per-request timeout")
 	flag.Parse()
 
 	if *runcMode != "cold" && *runcMode != "warm" {
 		log.Fatalf("-runc-mode must be cold or warm, got %q", *runcMode)
-	}
-	if *stepMB < 1 || *maxMB < *stepMB {
-		log.Fatalf("need 1 <= -step-mb <= -max-mb, got step=%d max=%d", *stepMB, *maxMB)
-	}
-
-	random := make([]byte, *maxMB<<20)
-	if _, err := rand.Read(random); err != nil {
-		log.Fatalf("generate payload: %v", err)
 	}
 
 	kubeconfig := os.Getenv("KUBECONFIG")
@@ -120,6 +132,7 @@ func main() {
 		broker:    *broker,
 		namespace: *namespace,
 		runcMode:  *runcMode,
+		token:     makeJWT(jwtSecret, 24*time.Hour),
 		enc:       json.NewEncoder(f),
 	}
 	ctx := context.Background()
@@ -143,19 +156,14 @@ func main() {
 	}
 
 	start := time.Now()
-	for mb := *stepMB; mb <= *maxMB; mb += *stepMB {
-		b.message = random[:mb<<20]
-		log.Printf("Payload %d MiB: %d runs", mb, *runs)
+	for i := 1; i <= *runs; i++ {
+		b.runOne("light", "/", i)
+		b.runOne("heavy", "/?heavy=true", i)
 
-		for i := 1; i <= *runs; i++ {
-			b.runOne("light", "/", i)
-			b.runOne("heavy", "/?heavy=true", i)
-
-			// Remove the runc pod so the next light request is not redirected to it.
-			if b.runcMode == "cold" {
-				if err := b.deleteColdPods(ctx); err != nil {
-					log.Printf("cleanup after run %d: %v", i, err)
-				}
+		// Remove the runc pod so the next light request is not redirected to it.
+		if b.runcMode == "cold" {
+			if err := b.deleteColdPods(ctx); err != nil {
+				log.Printf("cleanup after run %d: %v", i, err)
 			}
 		}
 	}
@@ -167,9 +175,8 @@ func main() {
 
 func (b *bench) runOne(kind, path string, run int) {
 	rec := record{
-		Method:    http.MethodPost,
+		Method:    http.MethodGet,
 		Path:      path,
-		BytesIn:   len(b.message),
 		Request:   kind,
 		Runtime:   "unknown",
 		StartMode: "unknown",
@@ -178,7 +185,7 @@ func (b *bench) runOne(kind, path string, run int) {
 	}
 
 	t0 := time.Now()
-	resp, err := b.client.Post(b.broker+path, "text/plain", bytes.NewReader(b.message))
+	resp, err := b.do(path)
 	if err == nil {
 		// Include the body transfer, like curl's time_total.
 		_, err = io.Copy(io.Discard, resp.Body)
@@ -203,12 +210,12 @@ func (b *bench) runOne(kind, path string, run int) {
 	if err := b.enc.Encode(rec); err != nil {
 		log.Printf("write record: %v", err)
 	}
-	fmt.Printf("size=%dMiB run=%d %-5s status=%d runtime=%s start=%s %.3fms\n",
-		len(b.message)>>20, run, kind, rec.Status, rec.Runtime, rec.StartMode, rec.DurationMs)
+	fmt.Printf("run=%d %-5s status=%d runtime=%s start=%s %.3fms\n",
+		run, kind, rec.Status, rec.Runtime, rec.StartMode, rec.DurationMs)
 }
 
 func (b *bench) get(path string) int {
-	resp, err := b.client.Get(b.broker + path)
+	resp, err := b.do(path)
 	if err != nil {
 		return 0
 	}

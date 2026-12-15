@@ -13,6 +13,9 @@ crate-type = ["cdylib"]
 anyhow = "1"
 spin-sdk = "8.0.0"
 http-body-util = "0.1"
-aes-gcm = { version = "0.10", default-features = false, features = ["aes", "alloc"] }
+hmac = "0.12"
+sha2 = "0.10"
+base64 = "0.22"
+serde_json = "1"
 
 [workspace]
