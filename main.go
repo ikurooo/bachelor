@@ -44,7 +44,6 @@ type BenchRecord struct {
 
 const jwtSecret = "bachelor-benchmark-secret"
 
-var token strin
 var token string
 
 func makeJWT(secret string, ttl time.Duration) string {
@@ -209,7 +208,7 @@ func measurePod(
 		Timestamp:     time.Now().UTC().Format(time.RFC3339Nano),
 		Method:        "POST",
 		Path:          "/",
-		BytesIn:       len(message),
+		BytesIn:       len(token),
 		Runtime:       runtimeName,
 		StartMode:     "cold",
 		PodName:       podName,
@@ -370,7 +369,7 @@ func runWarm(
 			Timestamp:  time.Now().UTC().Format(time.RFC3339Nano),
 			Method:     "POST",
 			Path:       "/",
-			BytesIn:    len(message),
+			BytesIn:    len(token),
 			Runtime:    runtimeName,
 			StartMode:  "warm",
 			PodName:    podName,
@@ -386,7 +385,7 @@ func runWarm(
 	return nil
 }
 
-func getAndDrain(c *http.Client, u string) (int, error) {
+func postAndDrain(c *http.Client, u string) (int, error) {
 	req, err := http.NewRequest(http.MethodGet, u, nil)
 	if err != nil {
 		return 0, err
