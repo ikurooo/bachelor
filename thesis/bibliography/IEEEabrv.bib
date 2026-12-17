@@ -1,0 +1,89 @@
+@article{besozzi2025webassembly,
+  title={WebAssembly and Unikernels: A Comparative Study for Serverless at the Edge},
+  author={Besozzi, Valerio and Fiasco, Enrico and Danelutto, Marco and Dazzi, Patrizio},
+  journal={arXiv preprint arXiv:2509.09400},
+  year={2025}
+}
+
+@inproceedings{agache2020firecracker,
+  title={Firecracker: Lightweight virtualization for serverless applications},
+  author={Agache, Alexandru and Brooker, Marc and Iordache, Alexandra and Liguori, Anthony and Neugebauer, Rolf and Piwonka, Phil and Popa, Diana-Maria},
+  booktitle={17th USENIX symposium on networked systems design and implementation (NSDI 20)},
+  pages={419--434},
+  year={2020}
+}
+
+@article{jonas2019cloud,
+  title={Cloud programming simplified: A Berkeley view on serverless computing},
+  author={Jonas, Eric and Schleier-Smith, Johann and Sreekanti, Vikram and Tsai, Chia-Che and Khandelwal, Anurag and Pu, Qifan and Shankar, Vaishaal and Carreira, Joao and Krauth, Karl and Yadwadkar, Neeraja and others},
+  journal={arXiv preprint arXiv:1902.03383},
+  year={2019}
+}
+
+@inproceedings{kivity2007kvm,
+  title={kvm: the Linux Virtual Machine Monitor},
+  author={Kivity, Avi and Kamay, Yaniv and Laor, Dor and Lublin, Uri and Liguori, Anthony},
+  booktitle={Proceedings of the Linux Symposium},
+  volume={1},
+  pages={225--230},
+  year={2007}
+}
+
+@article{kerrisk2013namespaces,
+  title={Namespaces in operation},
+  author={Kerrisk, Michael},
+  journal={LWN.net},
+  volume={1},
+  year={2013}
+}
+
+@inproceedings{lin2018containercracker,
+  title={An Empirical Study on Container Security Mechanisms},
+  author={Lin, Xi and Xing, Jian and Marais, Laurens},
+  booktitle={IEEE International Conference on Software Quality, Reliability and Security (QRS)},
+  pages={342--353},
+  year={2018}
+}
+
+@inproceedings{shillaker2020faasm,
+  title={Faasm: Lightweight Isolation for Efficient Stateful Serverless Computing},
+  author={Shillaker, Simon and Pietzuch, Peter},
+  booktitle={2020 USENIX Annual Technical Conference (USENIX ATC 20)},
+  pages={419--433},
+  year={2020}
+}
+
+@inproceedings{kang2025hybridserve,
+author = {Kang, Seokhyeon and Song, Moohyun and Kim, Taeyoon and Lee, Soohyuk and Han, Jaeseob and Kim, Hyeokman and Lee, Kyungyong},
+title = {HybridServe: Adaptive WebAssembly-Container Runtime Selection for Edge Serverless Computing},
+year = {2025},
+isbn = {9798400723025},
+publisher = {Association for Computing Machinery},
+address = {New York, NY, USA},
+url = {https://doi.org/10.1145/3774899.3775011},
+doi = {10.1145/3774899.3775011},
+abstract = {Edge serverless environments with limited CPU, memory, and heterogeneous hardware demand efficient execution under resource constraints. A key challenge in serverless computing is cold start, where a function instance is created and initialized from scratch instead of reusing an already initialized (warm) instance, which is particularly severe in edge environments. Container-based platforms exhibit cold start latencies exceeding hundreds of milliseconds with tens of megabyte images, while WebAssembly (WASM) provides less than ten millisecond initialization and compact binaries, but slower execution. We comprehensively analyze multiple WASM runtimes (Wasmtime, Wasmer, WasmEdge) and their compiler backends, revealing that WASM reduces cold start latency by up to 88.1\% and image size by up to 99.17\%, while exhibiting 36.15\% slower execution and 9.26\% higher power consumption for compute-intensive workloads. Based on these complementary characteristics, we propose HybridServe, a dynamic runtime selection framework that leverages WASM during container cold starts while preparing containers in the background. Evaluation on Azure Function Trace demonstrates 43.11\% average response time reduction versus WASM-only and 91.9\% cold start latency reduction versus container-only deployments, effectively mitigating the performance-isolation trade-off in edge serverless computing.},
+booktitle = {Proceedings of the 11th International Workshop on Serverless Computing},
+pages = {1–6},
+numpages = {6},
+keywords = {serverless, WebAssembly, container, edge computing},
+location = {Nashville, TN, USA},
+series = {WoSC11 '25}
+}
+
+@inproceedings{agarwal2024demand,
+  title={On-demand cold start frequency reduction with off-policy reinforcement learning in serverless computing},
+  author={Agarwal, Siddharth and Rodriguez, Maria A and Buyya, Rajkumar},
+  booktitle={International Conference on Computing, Intelligence and Data Analytics},
+  pages={1--24},
+  year={2024},
+  organization={Springer}
+}
+
+@inproceedings{marcelino2025roadrunner,
+  title={Roadrunner: Accelerating Data Delivery to WebAssembly-Based Serverless Functions},
+  author={Marcelino, Cynthia and Pusztai, Thomas and Nastic, Stefan},
+  booktitle={Proceedings of the 26th International Middleware Conference},
+  pages={354--368},
+  year={2025}
+}

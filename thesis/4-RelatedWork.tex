@@ -1,0 +1,26 @@
+\section{Related Work}
+\label{sec:BR:RelatedWork}
+
+\subsection{Adaptive Runtime Selection and Hybrid Runtimes}
+Recent studies have explored the combination of disparate execution technologies to bridge the performance-security gap in serverless and edge computing. A prominent example in this domain is \textbf{HybridServe} \cite{kang2025hybridserve}, which introduces an adaptive runtime selection mechanism between WebAssembly (WASM) and traditional containers. HybridServe leverages WASM's instantaneous startup to handle requests when active warm containers are unavailable, while routing requests to warm containers when possible to maximise native execution performance.
+
+Despite the conceptual similarity in dynamic runtime switching, existing approaches like HybridServe exhibit structural limitations that motivate the need for a more holistic, proxy-driven architecture:
+\begin{itemize}
+    \item \textbf{Individual Machine Scope vs. Proxy-Level Orchestration:} HybridServe operates strictly at the individual machine level, managing runtime decisions locally within a single node. In contrast, our approach employs an intelligent proxy layer capable of making global, decoupled routing decisions that select both the optimal runtime and the target machine across a distributed cluster.
+    \item \textbf{Absence of Comprehensive Metrics Collection:} HybridServe relies on localised runtime checks rather than a multidimensional metrics collection pipeline. It does not integrate real-time telemetry from cluster-wide resource utilisation, fine-grained runtime availability, to current warm pod states to inform its placement and routing decisions across the cluster.
+\end{itemize}
+
+\subsection{Proactive Cold-Start Mitigation and Reinforcement Learning}
+To minimise cold-start latencies in serverless environments, recent research has explored model-free predictive scaling strategies. Specifically, Agarwal et al. \cite{agarwal2024demand} proposed an off-policy Q-learning agent that dynamically determines the optimal number of function instances to pre-warm based on real-time platform metrics, such as average CPU utilisation and response failure rates, without requiring prior knowledge of workload patterns.
+
+While model-free reinforcement learning effectively reduces cold-start frequency by learning proactive scaling actions, unpredictable traffic spikes or infrastructure resource limits can still lead to missed pre-warming windows and unmitigated cold starts. Our proposed smart proxy addresses this residual delay by integrating WebAssembly (WASM) as a dynamic, low-overhead fallback:
+\begin{itemize}
+    \item \textbf{Instantaneous WASM Fallback vs. Unmitigated Cold Starts:} When incoming demand exceeds the pre-warmed capacity—or when a container or MicroVM cold start would otherwise be triggered—our proxy can immediately route excess execution requests to a WASM runtime. Leveraging WASM's microsecond-level instantiation, the proxy serves requests with negligible startup overhead while heavier container instances scale up in the background.
+    \item \textbf{Dual-Layer Cold-Start Defense:} By combining proactive instance scaling (e.g., via off-policy RL) with WASM as an immediate fallback layer, our framework mitigates both the \textit{frequency} of cold starts and the \textit{latency impact} during unexpected traffic surges.
+\end{itemize}
+
+\subsection{Payload Sensitivity and Serialisation Overheads in Runtime Selection}
+Although lightweight requests benefit immensely from WebAssembly's instant startup, data-intensive workloads reveal distinct performance bottlenecks. Recent findings by Marcelino et al. \cite{marcelino2025roadrunner} demonstrate that serialisation and deserialisation overheads severely impact sandboxed execution environments, becoming a dominant bottleneck for multi-megabyte payloads. 
+
+For large-scale data transfers (such as image processing or heavy payload ingestion), these serialisation costs can quickly eclipse initialisation advantages. This highlights a crucial routing consideration for our smart proxy: while the proxy gathers cluster-wide telemetry, runtime states, and warm instance availability, it must also evaluate payload characteristics. Consequently, for workloads with heavy data payloads, the proxy can leverage payload-aware routing to direct requests towards containerised runtimes (e.g., \texttt{runc})—even when no warm container is available—as avoiding severe serialisation penalties can outweigh the latency impact of a container cold start.
+

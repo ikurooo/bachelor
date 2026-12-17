@@ -1,0 +1,64 @@
+\section{Background}
+\subsection{Hypervisor-Based Virtualisation (Traditional VMs)}
+Traditional hypervisor-based virtualisation abstracts workloads at the hardware layer using a Virtual Machine Monitor (VMM) or hypervisor (e.g., QEMU/KVM~\cite{kivity2007kvm}). Each guest Virtual Machine (VM) runs its own full operating system kernel, device drivers, and applications.
+
+\subsection{Isolation Mechanism}
+Isolation is enforced by hardware features (e.g., Intel VT-x, AMD-V) and managed by the hypervisor. Because workloads do not share an operating system kernel, the security boundary is exceptionally robust; a vulnerability in a guest application or kernel cannot directly compromise the host or adjacent tenants.
+
+\subsection{Architectural Trade-offs}
+\begin{itemize}
+    \item \textbf{Resource Footprint:} Each instance requires a significant memory allocation (hundreds of megabytes to gigabytes) and substantial storage to maintain redundant operating system files~\cite{agache2020firecracker}.
+    \item \textbf{Initialisation Latency:} Booting a full virtual machine requires executing a virtual BIOS, initialising virtual PCI devices, and completing the guest OS boot sequence, resulting in startup times measured in seconds~\cite{agache2020firecracker}.
+\end{itemize}
+For short-lived, fine-grained serverless functions, the latency and memory overhead of traditional QEMU-style VMs make them economically and operationally impractical~\cite{jonas2019cloud}.
+\label{sec:BR}
+
+\subsection{OS-Level Virtualisation (Linux Containers)}
+Linux containers (e.g., Docker, LXC) shift the isolation boundary from the hardware abstraction layer down to the operating system kernel. Instead of packaging a full OS, containers package only the application bytecode, configuration files, and dependencies.
+
+\subsection{Isolation Primitives}
+Containers rely natively on isolation mechanisms built directly into the Linux kernel:
+\begin{itemize}
+    \item \textbf{Namespaces:} Separate system resources such as process IDs (PIDs), network interfaces, mount points, and inter-process communication (IPC) channels, ensuring that a container cannot view or access resources belonging to another workload~\cite{agache2020firecracker}.
+    \item \textbf{Control Groups (cgroups):} Provide resource throttling, accounting, and limits for CPU, memory, network bandwidth, and disc I/O, preventing the ``noisy neighbour'' effect where one tenant exhausts host capacity~\cite{agache2020firecracker}.
+    \item \textbf{seccomp-bpf:} Restricts the available system calls (syscalls) accessible to a containerised process, reducing the exposed kernel attack surface~\cite{agache2020firecracker}.
+\end{itemize}
+
+\subsection{The Fundamental Trade-off}
+Although containers offer fast startup times (milliseconds) and low resource overhead, they introduce a critical security risk: \textit{a shared operating system kernel}. A typical Linux kernel contains millions of lines of code and hundreds of system calls. If a malicious workload successfully executes an exploit targeting a kernel system call, it can escalate privileges and achieve complete host compromise~\cite{agache2020firecracker}. Container design thus forces an implicit trade-off between absolute security isolation and application code compatibility.
+
+\section{MicroVMs (Firecracker)}
+To address the performance gap of traditional hypervisors and the security risks of shared-kernel containers, specialised Virtual Machine Monitors were created. Firecracker, developed by Amazon Web Services, is an open-source VMM built specifically for serverless workloads (e.g., AWS Lambda and Fargate)~\cite{agache2020firecracker}.
+
+\subsection{Design Minimalization}
+Firecracker leverages the Linux Kernel-based Virtual Machine (KVM) infrastructure but completely removes the legacy emulation features found in traditional hypervisors such as QEMU~\cite{agache2020firecracker}. 
+\begin{itemize}
+    \item It \textbf{does not} offer a BIOS~\cite{agache2020firecracker}.
+    \item It \textbf{cannot} boot arbitrary kernels or support legacy operating systems such as Microsoft Windows without extensive modification.
+    \item It \textbf{does not} emulate legacy PCI devices or sound cards~\cite{agache2020firecracker}.
+    \item It \textbf{excludes} VM orchestration, live migration, and complex packaging mechanisms.
+\end{itemize}
+Instead, Firecracker provides a minimalist device model consisting soley of a REST-based configuration API, basic block storage, a network device, and a serial console~\cite{agache2020firecracker}.
+
+\subsection{Performance Characteristics}
+By minimising the attack surface to approximately 50k lines of Rust, Firecracker achieves near-container performance~\cite{agache2020firecracker}:
+\begin{equation}
+    M_{\text{overhead}} < 5\text{ MB per container} \label{eq:mem_overhead}
+\end{equation}
+\begin{equation}
+    T_{\text{boot}} < 125\text{ ms} \label{eq:boot_time}
+\end{equation}
+This allows infrastructure providers to spin up to 150 MicroVMs per second per host, ensuring rapid \textit{fast switching} and aggressive \textit{resource overcommitting} (dynamically packing virtual CPU and memory resources based on active real-time demand)~\cite{agache2020firecracker}.
+
+\section{WebAssembly (WASM) as a Cloud Runtime}
+WebAssembly (WASM) represents the absolute lightweight end of the runtime spectrum, abstracting workloads at the application bytecode and language-runtime layer rather than the operating system or hardware level.
+
+\subsection{Isolation Mechanism}
+Unlike traditional virtual machines or containers, WASM handles security entirely through software within its runtime environment rather than relying on hardware or operating system boundaries~\cite{haas2017bringing}. When a WASM programme runs, the system allocates it a single, isolated block of memory called \textit{linear memory}, divided into predictable 64~KiB segments~\cite{haas2017bringing}. Every time the programme attempts to read or write data, the runtime automatically verifies that the target address falls within this allowed range~\cite{haas2017bringing}. Any out-of-bounds memory access causes the system to immediately shut down the programme to prevent unauthorised access. By default, the sandbox provides zero access to the host machine's files, network, or hardware unless permissions are explicitly granted through the WebAssembly System Interface (WASI).
+
+\subsection{Architectural Trade-offs}
+\begin{itemize}
+    \item \textbf{Microsecond Latency:} Because WASM avoids booting an operating system kernel or initialising virtual hardware, programmes can instantiate and execute in microseconds rather than milliseconds~\cite{shillaker2020faasm}.
+    \item \textbf{Minimal Resource Consumption:} With memory footprints often measured in kilobytes or low megabytes, thousands of isolated programmes can run simultaneously on a single physical server without exhausting hardware capacity~\cite{shillaker2020faasm}.
+    \item \textbf{The Compatibility Barrier:} Unlike containers or Firecracker MicroVMs that run unmodified Linux applications, WASM requires developers to recompile original source code specifically into a WASM format~\cite{agache2020firecracker, shillaker2020faasm}. Furthermore, because the sandbox restricts direct system access, WASM is poorly suited for legacy applications requiring deep operating system dependencies or direct hardware control.
+\end{itemize}

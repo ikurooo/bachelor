@@ -1,0 +1,54 @@
+\section{Experimental Design}
+\label{sec:IMPSetup}
+
+This section describes the high-level architectural design of the proposed adaptive execution management framework. The system dynamically dispatches heterogeneous workload requests across distributed compute nodes by evaluating real-time operational telemetry and runtime characteristics.
+
+\begin{figure}[!tb]
+\centering
+\definecolor{boxbg}{rgb}{0.95, 0.96, 0.98}
+\definecolor{boxborder}{rgb}{0.7, 0.75, 0.85}
+\setlength{\fboxsep}{4pt}
+\setlength{\fboxrule}{0.8pt}
+\fbox{%
+\begin{minipage}{0.96\columnwidth}
+\small
+\centering
+\textbf{[ Ingress Compute Requests ]} \\
+$\downarrow$ \\[2pt]
+\fbox{%
+\begin{minipage}{0.92\columnwidth}
+\centering
+\textbf{Intelligent Request Router \& Proxy Component} \\[4pt]
+\begin{tabular}{@{}c c@{}}
+\fbox{\parbox{0.42\columnwidth}{\centering \textbf{Node State Registry}\\(Telemetry Cache)}} & 
+\fbox{\parbox{0.42\columnwidth}{\centering \textbf{Multi-Criteria Decision Engine}\\(Placement Evaluation)}}
+\end{tabular}
+\end{minipage}
+} \\
+\textit{Routing Decision ($D$)} \\
+$\downarrow$ \\[2pt]
+\fbox{%
+\begin{minipage}{0.92\columnwidth}
+\centering
+\textbf{Target Single-Machine Compute Node} \\[4pt]
+\fbox{%
+\begin{minipage}{0.94\columnwidth}
+\centering
+\textbf{Co-located Execution Runtimes} \\[4pt]
+\begin{tabular}{@{}c c@{}}
+\fbox{\parbox{0.43\columnwidth}{\centering \textbf{Lightweight Sandbox Runtime}\\\textit{(Runtime Type A)}}} & 
+\fbox{\parbox{0.43\columnwidth}{\centering \textbf{Containerised Runtime}\\\textit{(Runtime Type B)}}}
+\end{tabular} \\[4pt]
+\end{minipage}
+}
+\end{minipage}
+}
+\end{minipage}
+}
+\caption{Abstract High-Level Architecture showing the proxy routing requests between co-located runtimes within a single host machine.}
+\label{fig:arch_diagram}
+\end{figure}
+
+\subsection{System Overview \& Control Flow}
+
+The overall architecture consists of three core layers: the Client Ingress Layer, the Intelligent Routing Component, and the Dual-Runtime Execution Subsystem. Fig.~\ref{fig:arch_diagram} illustrates the end-to-end data flow and decision pipeline.
