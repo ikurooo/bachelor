@@ -1,0 +1,22 @@
+baseline avail_kb=8450068 pss_kb=78114
+baseline avail_kb=8253192 pss_kb=84313
+runc-pods N=1 avail_kb=8263672 pss_kb=84241
+spin-pods N=1 avail_kb=8263696 pss_kb=125697
+baseline avail_kb=8347988 pss_kb=78311
+runc-pods N=2 avail_kb=8346464 pss_kb=90453
+spin-pods N=2 avail_kb=8340932 pss_kb=131678
+baseline avail_kb=8374068 pss_kb=78874
+runc-pods N=5 avail_kb=8305084 pss_kb=104648
+spin-pods N=5 avail_kb=8259956 pss_kb=170610
+baseline avail_kb=8347268 pss_kb=73146
+runc-pods N=10 avail_kb=8350384 pss_kb=126456
+spin-pods N=10 avail_kb=8255044 pss_kb=223643
+baseline avail_kb=8211940 pss_kb=75135
+runc-pods N=20 avail_kb=7799040 pss_kb=181227
+spin-pods N=20 avail_kb=7888536 pss_kb=341199
+baseline avail_kb=8204440 pss_kb=80451
+spin-host N=1 avail_kb=8237088 pss_kb=127172
+spin-host N=2 avail_kb=8243940 pss_kb=129804
+spin-host N=5 avail_kb=8186092 pss_kb=141820
+spin-host N=10 avail_kb=8133584 pss_kb=159914
+spin-host N=20 avail_kb=7936616 pss_kb=195685

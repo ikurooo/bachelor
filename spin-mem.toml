@@ -1,0 +1,103 @@
+spin_manifest_version = 2
+[application]
+name = "mem"
+[[trigger.http]]
+route = "/f1/..."
+component = "f1"
+[component.f1]
+source = "mem/f1.wasm"
+[[trigger.http]]
+route = "/f2/..."
+component = "f2"
+[component.f2]
+source = "mem/f2.wasm"
+[[trigger.http]]
+route = "/f3/..."
+component = "f3"
+[component.f3]
+source = "mem/f3.wasm"
+[[trigger.http]]
+route = "/f4/..."
+component = "f4"
+[component.f4]
+source = "mem/f4.wasm"
+[[trigger.http]]
+route = "/f5/..."
+component = "f5"
+[component.f5]
+source = "mem/f5.wasm"
+[[trigger.http]]
+route = "/f6/..."
+component = "f6"
+[component.f6]
+source = "mem/f6.wasm"
+[[trigger.http]]
+route = "/f7/..."
+component = "f7"
+[component.f7]
+source = "mem/f7.wasm"
+[[trigger.http]]
+route = "/f8/..."
+component = "f8"
+[component.f8]
+source = "mem/f8.wasm"
+[[trigger.http]]
+route = "/f9/..."
+component = "f9"
+[component.f9]
+source = "mem/f9.wasm"
+[[trigger.http]]
+route = "/f10/..."
+component = "f10"
+[component.f10]
+source = "mem/f10.wasm"
+[[trigger.http]]
+route = "/f11/..."
+component = "f11"
+[component.f11]
+source = "mem/f11.wasm"
+[[trigger.http]]
+route = "/f12/..."
+component = "f12"
+[component.f12]
+source = "mem/f12.wasm"
+[[trigger.http]]
+route = "/f13/..."
+component = "f13"
+[component.f13]
+source = "mem/f13.wasm"
+[[trigger.http]]
+route = "/f14/..."
+component = "f14"
+[component.f14]
+source = "mem/f14.wasm"
+[[trigger.http]]
+route = "/f15/..."
+component = "f15"
+[component.f15]
+source = "mem/f15.wasm"
+[[trigger.http]]
+route = "/f16/..."
+component = "f16"
+[component.f16]
+source = "mem/f16.wasm"
+[[trigger.http]]
+route = "/f17/..."
+component = "f17"
+[component.f17]
+source = "mem/f17.wasm"
+[[trigger.http]]
+route = "/f18/..."
+component = "f18"
+[component.f18]
+source = "mem/f18.wasm"
+[[trigger.http]]
+route = "/f19/..."
+component = "f19"
+[component.f19]
+source = "mem/f19.wasm"
+[[trigger.http]]
+route = "/f20/..."
+component = "f20"
+[component.f20]
+source = "mem/f20.wasm"
